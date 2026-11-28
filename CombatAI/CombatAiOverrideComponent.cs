@@ -387,6 +387,13 @@ namespace CombatAI
             // IntendedTarget = "who I'm fighting" -- managed intent, always
             // recorded even when the free policy below nulls the native write.
             IntendedTarget = desired;
+            // TARGETHOOK (steered group + gtnative + armed score detour):
+            // every positive AND null write in this file funnels through here;
+            // suppress them all so the native enemy-cache eval/commit path is
+            // the ONLY writer of the target slot (our influence is the score
+            // factor inside apply_crowd_adjustment, not SetTargetAgent).
+            if (_gfHookMode && _steerGroup && CombatAiState.GroupFightMode)
+                return;
             // FREE TARGET policy: every positive lock write in this file
             // funnels through here, so forcing desired=null keeps the native
             // slot at -1 for the whole drive. `attack` keeps the lock only
@@ -2247,7 +2254,20 @@ namespace CombatAI
                     float reachSlack = _steerGroup && CombatAiState.GroupNativeTarget
                         && CombatAiState.GfNativemove ? GroupReachSlack : 0f;
                     if (flatDist > MeleeReach() + reachSlack)
-                        return _approachGait;
+                    {
+                        // ai79: native parks agents at ITS engagement distance,
+                        // which is weapon-aware and often beyond the
+                        // WeaponLength+margin guess above -- the FSM then never
+                        // even evaluates attacking (the stalls). Native's own
+                        // strike-window byte (per-weapon, facing/geometry-aware,
+                        // validated in ai79: fresh bytes flip cleanly with
+                        // weapon-aware range boundaries) is the real combat
+                        // range. When it says strikable, fall through into the
+                        // attack evaluation instead of pushing gait forever.
+                        if (!(_gfHookMode && CombatAiState.GfStrike && NativeStrikeProbe.TargetStrikable(Agent)))
+                            return _approachGait;
+                        _gsumStrikeUsed++;
+                    }
 
                     // Turn-taking: it's only really the PLAYER's turn once they've
                     // released the swing (AttackRelease = committed, hit in flight).
@@ -3387,7 +3407,46 @@ namespace CombatAI
             float dotLim = _gfDefenderActive ? GroupStartDot : GroupStartDotND;
             Vec2 to = target.Position.AsVec2 - Agent.Position.AsVec2;
             float d = to.Length;
-            if (d > reachLim * MeleeReach())
+            // ai79/ai80: native's own strike evaluation (eval_strike_windows,
+            // weapon/facing/geometry-aware, computed against the committed
+            // target) is the ground truth for combat range. When it is fresh
+            // AND describes the target we're evaluating (native commit ==
+            // attack target -- true in hook baseline; false during defender
+            // demand divergence), it is AUTHORITATIVE both ways: strikable
+            // overrides the heuristic when it says too far (loosen), and
+            // not-strikable blocks the start even inside heuristic reach
+            // (tighten -- the swing would whiff; user: with target lock and
+            // no crazy movement, in-range means the attack reaches).
+            // Stale/invalid/mismatched reads fail open to the heuristic.
+            bool nativeRange = false;
+            bool strikable = false;
+            if (_gfHookMode && CombatAiState.GfStrike)
+            {
+                NativeStrikeProbe.StrikeRead sr = NativeStrikeProbe.Read(Agent);
+                if (sr.Valid && sr.Fresh)
+                {
+                    Agent nlock = null;
+                    try { nlock = Agent.GetTargetAgent(); } catch { }
+                    if (nlock == target)
+                    {
+                        nativeRange = true;
+                        strikable = sr.CanStrike != 0 && sr.InReach != 0;
+                    }
+                }
+            }
+            if (nativeRange)
+            {
+                if (!strikable)
+                {
+                    _gsumStrikeTight++;
+                    return false;
+                }
+                if (d > reachLim * MeleeReach())
+                    _gsumStrikeUsed++;
+                // strikable: the distance gate is satisfied by native --
+                // the facing-dot check below still applies.
+            }
+            else if (d > reachLim * MeleeReach())
                 return false;
             Vec2 face = Agent.GetMovementDirection();
             if (face.LengthSquared < 0.0001f) face = Agent.LookDirection.AsVec2;

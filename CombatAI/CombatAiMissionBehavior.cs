@@ -148,8 +148,10 @@ namespace CombatAI
         public static bool GfSpice = true;       // aggressive group tuning profile (armed at fight start)
         public static bool GfDefmove = true;     // defender 2v1 step-out correction via the translator
         public static bool GfSwap = true;        // coordinated target swaps + cover handoffs
+        public static bool GfTargetHook = true;  // native target formula hook (NativeTargetScoring): native picks, FSM demand via score factor
         public static bool GfRig2v1 = true;      // rigged 2v1 control (defender keeps attackers in view)
         public static bool GfAssist = true;      // closing assist when native stalls outside our reach
+        public static bool GfStrike = true;      // native strike bytes (aiComp+0xdc/+0xdd) loosen the attack-start range gate
 
         // GroupFight5v5 menu entry (`combatai.groupsize <2..20>`). 5 == the
         // stock 5v5; AO reads the team-practice counts we push at arm time,
@@ -902,6 +904,7 @@ namespace CombatAI
             ReleaseSwingLock();
             NativeTargetGuard.ClearWatch();   // released-agent watchdog dies with the mission
             NativeSteerOverride.ClearRegistry();   // steer channel keys die with the mission
+            NativeTargetScoring.ClearDemandAll();  // FSM demands die with the mission
             // Arena fight teardown: put AO's MCM counts back and clear every
             // flag we armed -- a stale SparMode index would drive the wrong
             // agent in a later mission, and a lingering DuelMode surprises

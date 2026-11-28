@@ -181,6 +181,8 @@
     <Compile Include="ArenaShieldPatch.cs" />
     <Compile Include="NativeTargetGuard.cs" />
     <Compile Include="NativeSteerOverride.cs" />
+    <Compile Include="NativeTargetScoring.cs" />
+    <Compile Include="NativeStrikeProbe.cs" />
     <Compile Include="MasterStrikesHarmonyPatches.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>

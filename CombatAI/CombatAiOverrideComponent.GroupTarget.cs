@@ -40,6 +40,9 @@ namespace CombatAI
         private const float DefenderGraceSeconds = 0.4f;  // defender mode off-debounce (deliberate debounce)
         private const float DefenderEvalSeconds = 0.25f;  // defender attacker re-pick interval
         private const float DefenderSwitchMargin = 1.3f;  // attacker switch needs this score multiple (jitter guard)
+        private const float DemandHoldSeconds = 0.4f;    // ai75: a demand candidate holds this long before a different one may replace it
+        private const float DemandHoldRangeR = 2.5f;     // ai75: held candidate beyond this x reach releases the hold
+        private const float CoverCooldown = 1.0f;        // ai75: cover-handoff re-fire cooldown (was per-tick at contact)
         private const float DefenderGapMin = 2.0f;        // defender post-swing gap min s (attack less)
         private const float DefenderGapMax = 3.8f;        // defender post-swing gap max s
         private const float GroupStartReachRND = 1.25f;   // non-defender start gate range (x reach)
@@ -142,8 +145,16 @@ namespace CombatAI
         private readonly float[] _gfrAt = new float[8];
         private bool _gfQuickPerm;                       // excursion is permanent (H stays covered)
         private bool _gfRigged;                          // rigged 2v1 role drives _rigGoal this tick
+        private bool _gfDemandSet;                       // an FSM demand is registered in NativeTargetScoring for this agent
+        private bool _gfHookMode;                        // targethook armed this tick: native owns the target pick
+        private bool _gfPickDemand = true;               // this tick's fsm pick is an FSM decision (demand) vs a baseline weight pick (follow native)
+        private Agent _gfDemandHold;                     // sticky demand: the ONE candidate held in the FSM layer (ai75 churn fix)
+        private float _gfDemandHoldAt = -99f;            // when the hold was (re)stamped
+        private bool _gfDemandForce;                     // GfTargetTick made a DELIBERATE pick change this tick (quick/swap/cover/defender) -> adopt immediately
+        private float _gfCoverCdAt = -99f;               // cover-handoff cooldown (ai75: re-fired every tick at fight start)
         private int _gfRigRole;                          // 0 none / 1 defender / 2 attacker (rig-on/off logs)
         private bool _gfAssist;                          // closing-assist owns _rigGoal this tick
+        private float _gfNrngAt = -99f;                  // per-agent [NRNG] log throttle
         private float _gfStallSince = -1f;               // first tick speed < AssistSpeed in Approach
         private float _gfOutReachSince = -1f;            // first tick Approach-with-pd-in-(reach,3r]
         private float _gfStallLogAt = -99f;
@@ -612,8 +623,9 @@ namespace CombatAI
         // attack + the target picks below. Layer OFF = the baseline
         // weights/native pick and native-facing.
         // =====================================================================
-        private Agent GfTargetTick(Mission m, Agent nativePick)
+        private Agent GfTargetTick(Mission m, Agent nativePick, bool hookMode)
         {
+            _gfPickDemand = true;   // decision pick by default; baseline paths clear it
             Agent cur = _gfPair;
             float reach = MeleeReach();
             Vec2 pos = Agent.Position.AsVec2;
@@ -658,6 +670,63 @@ namespace CombatAI
             _gfDefenderActive = _brainClock < _gfDefenderUntil;
             bool wasLayer = _gfLayerActive;
 
+            // TARGETHOOK (user directive ai76): the FSM demands a target for
+            // the DEFENDER layer ONLY -- no quick/swap/cover target control,
+            // no sticky or modified target for anyone else. Native owns
+            // every non-defender pick; the FSM follows the native commit so
+            // the duel FSM fights whoever native actually chose. (ai76 bug:
+            // baseline hook ticks never wrote _gfPair -> pair null/stale ->
+            // ComputeDuelFlag skipped -> agents stood in reach of their
+            // target without ever attacking.)
+            if (hookMode)
+            {
+                if (_gfQuickOn)   // can't start in hook mode; unwind a mode-toggle leftover
+                {
+                    _gfQuickOn = false;
+                    _gfQuickPerm = false;
+                    _gfQuickTarget = null;
+                    _gfQuickCdAt = _brainClock;
+                    _gfForceQuick = false;
+                    GfBusyUntil.Remove(Agent.Index);
+                }
+                if (_gfDefenderActive)
+                {
+                    _gfLayerActive = true;
+                    Agent dpick = GfDefenderPick(m, cur, pos, reach);
+                    if (!CombatLive(dpick) && CombatLive(_gfDemandHold)
+                        && (_gfDemandHold.Position.AsVec2 - pos).Length <= DemandHoldRangeR * reach)
+                        dpick = _gfDemandHold;   // momentary attacker-scan gap: keep the held demand
+                    if (!CombatLive(dpick))
+                    {
+                        // no attacker known this tick -- native takes the wheel.
+                        // NO demand: a non-attacker must never be demanded.
+                        _gfPickDemand = false;
+                        _gfDemandHold = null;
+                        dpick = CombatLive(nativePick) ? nativePick : null;
+                    }
+                    if (!wasLayer)
+                    {
+                        _gfLayerReason = "defender";
+                        GFsmLog(m, "layer-on defender", cur, dpick);
+                    }
+                    if (dpick != cur && _gfPickDemand)
+                    {
+                        _gsumPairChg++;
+                        GFsmLog(m, "pick-change defender", cur, dpick);
+                        _gfDemandForce = true;   // deliberate defender switch -> adopt immediately
+                    }
+                    return dpick;
+                }
+                _gfLayerActive = false;
+                _gfLayerReason = "";
+                _gfPickDemand = false;
+                _gfDemandHold = null;
+                Agent nat = CombatLive(nativePick) ? nativePick : null;
+                if (wasLayer)
+                    GFsmLog(m, "layer-off", cur, nat);
+                return nat;
+            }
+
             // H guarding bookkeeping (T1 trigger) -- measured on the current
             // 1v1 target before any quick check fires.
             if (CombatLive(cur) && cur.GetCurrentActionStage(1) != Agent.ActionStage.AttackRelease
@@ -697,9 +766,13 @@ namespace CombatAI
                 Agent back = _gfDefenderActive ? GfDefenderPick(m, cur, pos, reach)
                     : (_gfQuickPerm && CombatLive(e) ? e
                         : (homeFree && CombatLive(_gfFsmHome)
-                            ? _gfFsmHome : GfBaselinePick(m, nativePick)));
+                            ? _gfFsmHome : null));
                 if (!CombatLive(back))
+                {
                     back = GfBaselinePick(m, nativePick);
+                    _gfPickDemand = false;   // baseline pick: native's score stands
+                    _gfDemandHold = null;    // and the demand hold hands back to native
+                }
                 bool wasPerm = _gfQuickPerm;
                 _gfQuickOn = false;
                 _gfQuickPerm = false;
@@ -720,6 +793,7 @@ namespace CombatAI
                 {
                     _gsumPairChg++;
                     GFsmLog(m, homeFree ? "return-home-free" : "pick-change", cur, back);
+                    _gfDemandForce = true;   // deliberate excursion return -> adopt immediately
                 }
                 return back;
             }
@@ -740,6 +814,7 @@ namespace CombatAI
                 {
                     _gsumPairChg++;
                     GFsmLog(m, "pick-change defender", cur, pick);
+                    _gfDemandForce = true;   // deliberate defender switch -> adopt immediately
                 }
                 return pick;
             }
@@ -758,6 +833,7 @@ namespace CombatAI
                     GfAssign.Remove(Agent.Index);
                     if (at != cur)
                         GFsmLog(m, "swap-take", cur, at);
+                    _gfDemandForce = true;   // deliberate assignment -> adopt immediately
                     return at;
                 }
                 GfAssign.Remove(Agent.Index);
@@ -814,6 +890,7 @@ namespace CombatAI
                     _gsumSwaps++;
                     _gsumPairChg++;
                     GFsmLog(m, $"swap M#{Agent.Index}<->F#{fSwap.Index}", cur, tF);
+                    _gfDemandForce = true;   // deliberate coordinated swap -> adopt immediately
                     return tF;
                 }
             }
@@ -821,14 +898,17 @@ namespace CombatAI
             // S1b cover handoff: leave H for a close uncovered newcomer only
             // while H stays covered (ally already on it, or a free nearby
             // friend takes the assignment).
-            if (CombatAiState.GfSwap && contact && safeTick && !GfAssign.ContainsKey(Agent.Index))
+            if (CombatAiState.GfSwap && contact && safeTick && !GfAssign.ContainsKey(Agent.Index)
+                && _brainClock - _gfCoverCdAt >= CoverCooldown)
             {
                 Agent eCov = FindCoverTarget(m, cur, pos, reach);
                 if (eCov != null && GfCoverOk(m, cur, pos))
                 {
+                    _gfCoverCdAt = _brainClock;
                     _gsumCovers++;
                     _gsumPairChg++;
                     GFsmLog(m, "cover-handoff", cur, eCov);
+                    _gfDemandForce = true;   // deliberate cover handoff -> adopt immediately
                     return eCov;
                 }
             }
@@ -859,11 +939,14 @@ namespace CombatAI
                     _gsumPairChg++;
                     GFsmLog(m, coverOk ? "layer-on quick-perm " + _gfQuickReason
                         : "layer-on quick-return " + _gfQuickReason, cur, e);
+                    _gfDemandForce = true;   // deliberate quick excursion -> adopt immediately
                     return e;
                 }
             }
             _gfLayerActive = false;
             _gfLayerReason = "";
+            _gfPickDemand = false;   // baseline weight pick: in hook mode the lock follows native
+            _gfDemandHold = null;    // baseline hands the pick back to native -- no demand hold
             if (wasLayer)
                 GFsmLog(m, "layer-off", cur, baseline);
             else if (baseline != cur)
@@ -888,7 +971,12 @@ namespace CombatAI
         private Agent GfDefenderPick(Mission m, Agent cur, Vec2 pos, float reach)
         {
             bool curAtk = CombatLive(cur) && cur.GetTargetAgent() == Agent;
-            if (_brainClock - _gfDefEvalAt < DefenderEvalSeconds && curAtk)
+            // Throttle + switch margin apply REGARDLESS of curAtk: when the
+            // current pick stops attacking us, an unthrottled argmax re-pick
+            // every tick flips between the whole attacker set (ai75 demand
+            // churn). Hold the eval cadence and keep the 1.3x margin so a
+            // jitter rival can't replace the held attacker every tick.
+            if (CombatLive(cur) && _brainClock - _gfDefEvalAt < DefenderEvalSeconds)
                 return cur;
             _gfDefEvalAt = _brainClock;
             Agent best = null;
@@ -908,7 +996,7 @@ namespace CombatAI
             }
             if (best == null)
                 return curAtk ? cur : null;
-            if (curAtk && best != cur && bestS < DefenderSwitchMargin * curS)
+            if (CombatLive(cur) && best != cur && bestS < DefenderSwitchMargin * curS)
                 return cur;
             return best;
         }
@@ -1230,6 +1318,7 @@ namespace CombatAI
         private static int _gsumSpread110, _gsumDefFix, _gsumGapHoldND, _gsumBlkNormal, _gsumBlkHold;
         private static int _gsumSwaps, _gsumCovers, _gsumQuickPerm, _gsumSurpriseRolls;
         private static int _gsumAssist, _gsumStalled, _gsumStallLogs;
+        private static int _gsumStrikeUsed, _gsumStrikeYes, _gsumStrikeNo, _gsumNrngLogs, _gsumStrikeTight;
         private static int _gsumRigDef, _gsumRigAtk;
         private static float _gsumLastAt = -99f;
         internal static void GfSumTick(Mission m)
@@ -1249,7 +1338,7 @@ namespace CombatAI
                 $"blkNormD={_gsumBlkNormal} blkHoldD={_gsumBlkHold} " +
                 $"swaps={_gsumSwaps} covers={_gsumCovers} quickPerm={_gsumQuickPerm} " +
                 $"surpriseRolls={_gsumSurpriseRolls} rigDef={_gsumRigDef} rigAtk={_gsumRigAtk} " +
-                $"assist={_gsumAssist} stalled={_gsumStalled} " +
+                $"assist={_gsumAssist} stalled={_gsumStalled} strike={_gsumStrikeUsed}/{_gsumStrikeYes}/{_gsumStrikeNo} tight={_gsumStrikeTight} " +
                 $"nativemove={(CombatAiState.GfNativemove ? 1 : 0)} samples={_gsumTicks}");
             _gsumTicks = _gsumDefender = _gsumPairChg = 0;
             _gsumQuickStart = _gsumQuickRet = 0;
@@ -1258,6 +1347,7 @@ namespace CombatAI
             _gsumSpread110 = _gsumDefFix = _gsumGapHoldND = _gsumBlkNormal = _gsumBlkHold = 0;
             _gsumSwaps = _gsumCovers = _gsumQuickPerm = _gsumSurpriseRolls = _gsumRigDef = _gsumRigAtk = 0;
             _gsumAssist = _gsumStalled = _gsumStallLogs = 0;
+            _gsumStrikeUsed = _gsumStrikeYes = _gsumStrikeNo = _gsumStrikeTight = 0;
             _gsumLastAt = now;
         }
 

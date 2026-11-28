@@ -25,6 +25,7 @@ namespace CombatAI
             // Shutdown — never let cleanup crash the unload path.
             try { NativeTargetGuard.Shutdown(); } catch { }
             try { NativeSteerOverride.Shutdown(); } catch { }
+            try { NativeTargetScoring.Shutdown(); } catch { }
         }
 
         protected override void OnGameStart(Game game, IGameStarter gameStarter)

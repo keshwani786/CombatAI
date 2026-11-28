@@ -178,16 +178,129 @@ namespace CombatAI
             // fallback. GroupComputeLook arms the free-look heading for the
             // steer block (dissolved while attacking, aimed at the worst
             // threat while exposed).
+            // targethook: native owns the lock -- the score detour
+            // (apply_crowd_adjustment) applies our FSM-demand factor inside
+            // the REAL native formula, so targets commit through the native
+            // pending-pair/hysteresis path instead of SetTargetAgent writes.
+            // Weight phase = pass-through (x1.0): the FSM pick still computes
+            // every tick; only a DIVERGENT pick becomes a native-side demand.
+            bool hookTarget = CombatAiState.GroupNativeTarget && CombatAiState.GfTargetHook
+                && NativeTargetScoring.EnsureArmed();
+            bool wasHook = _gfHookMode;
+            _gfHookMode = false;
             if (CombatAiState.GroupNativeTarget)
             {
                 GroupThreatScan(m);   // scan first: the weighted pick reads _gfLookScan/_gfNearest
                 Agent nativePick = null;
                 try { nativePick = Agent.GetTargetAgent(); }
                 catch { }
-                _gfPair = GfTargetTick(m, nativePick);   // 4x layer pick (defender/quick) or baseline weights
+                Agent fsmPick = GfTargetTick(m, nativePick, hookTarget);   // what the FSM wants
+                if (hookTarget)
+                {
+                    // auto-select must be ON: the enemy-cache eval is what
+                    // runs apply_crowd_adjustment (the detour). Managed target
+                    // writes are suppressed by the EnsureTargetAgent funnel
+                    // while _gfHookMode is true.
+                    if (_autoTargetDisabled)
+                        SetAutoTargeting(true);
+                    // native owns the target slot for the WHOLE hook drive
+                    // (demand AND baseline ticks) -- the funnel suppresses
+                    // every managed write, not just on demand ticks.
+                    _gfHookMode = true;
+                    // Demands are for FSM DECISIONS only (defender pick, quick
+                    // excursion, swap/cover, mid-chain holds). A plain baseline
+                    // weight divergence follows native -- the weight formula is
+                    // not re-imposed through the demand channel.
+                    //
+                    // STICKY DEMAND (ai75): the FSM layer stores ONE demanded
+                    // agent id (_gfDemandHold) and keeps demanding it as long
+                    // as the FSM wants it -- the demand only moves when the
+                    // held target dies / leaves range, or the FSM pick has
+                    // been a DIFFERENT candidate for the full hold window
+                    // (a deliberate re-pick: defender switch, quick/swap/
+                    // cover). Per-tick argmax jitter between two equally-
+                    // scored attackers can no longer churn the demand table.
+                    if (_gfPickDemand && CombatLive(fsmPick))
+                    {
+                        // A DELIBERATE FSM decision this tick (quick/swap/
+                        // cover/defender-switch/excursion-return) adopts the
+                        // pick immediately -- only jitter between identical
+                        // decisions is held.
+                        if (_gfDemandForce)
+                        {
+                            _gfDemandHold = fsmPick;
+                            _gfDemandHoldAt = _brainClock;
+                            _gfDemandForce = false;
+                        }
+                        Agent held = CombatLive(_gfDemandHold)
+                            && (_gfDemandHold.Position.AsVec2 - Agent.Position.AsVec2).Length
+                                <= DemandHoldRangeR * MeleeReach() ? _gfDemandHold : null;
+                        if (held == null)
+                        {
+                            _gfDemandHold = fsmPick;          // first demand / held died: adopt
+                            _gfDemandHoldAt = _brainClock;
+                            held = fsmPick;
+                        }
+                        else if (held.Index != fsmPick.Index)
+                        {
+                            if (_brainClock - _gfDemandHoldAt >= DemandHoldSeconds)
+                            {
+                                _gfDemandHold = fsmPick;      // deliberate re-pick after the hold
+                                _gfDemandHoldAt = _brainClock;
+                                held = fsmPick;
+                            }
+                            // else: fsmPick flipped to a jitter rival -- the
+                            // held candidate stays the demand until the hold
+                            // elapses (ONE target, not the whole attacker set).
+                        }
+                        else
+                            _gfDemandHoldAt = _brainClock;    // same pick: keep the hold fresh
+                        // The demand stays SET for the whole hold -- clearing
+                        // it whenever native happens to commit the same target
+                        // opens a window where native's next re-score runs
+                        // unmultiplied and can unseat the held target mid-
+                        // fight (the x1000 must be present at every re-eval
+                        // of the defender's cache, not just the first).
+                        NativeTargetScoring.SetFsmDemand(Agent.Index, held.Index);
+                        _gfDemandSet = true;
+                        _gfPair = held;
+                    }
+                    else
+                    {
+                        // baseline: native owns the pick -- the FSM follows
+                        // the native commit (fsmPick IS the native target in
+                        // hook mode) so the duel FSM fights whoever native
+                        // actually chose. ai76 bug: _gfPair was never written
+                        // here -> null/stale pair -> ComputeDuelFlag skipped
+                        // -> agents stood in reach without attacking.
+                        _gfPair = CombatLive(fsmPick) ? fsmPick : null;
+                        if (_gfDemandSet)
+                        {
+                            NativeTargetScoring.ClearFsmDemand(Agent.Index);
+                            _gfDemandSet = false;
+                        }
+                        _gfDemandHold = null;
+                    }
+                    _gfDemandForce = false;   // consumed either way
+                }
+                else
+                {
+                    if (wasHook)
+                        SetAutoTargeting(false);   // back to the managed-lock model
+                    _gfPair = fsmPick;
+                }
             }
             else
                 _gfPair = GroupPickTarget(m);
+            // Demand cleanup when the hook path is off this tick (hook
+            // disarmed, mode left, non-gtnative branch): a stale demand
+            // would keep forcing an old candidate.
+            if (!hookTarget && _gfDemandSet)
+            {
+                NativeTargetScoring.ClearFsmDemand(Agent.Index);
+                _gfDemandSet = false;
+                _gfDemandHold = null;
+            }
             GroupComputeLook(m, dt);
             // Mid-chain commits keep their target so the FSM can finish the
             // swing; a dead target always re-resolves.
@@ -197,7 +310,8 @@ namespace CombatAI
             // Permanent lock -- asserted EVERY tick, and never a null write
             // here: a dead lock self-heals on the next positive write while a
             // null write is the active-melee crash window (research 12).
-            if (_gfPair != null)
+            // targethook: the score detour owns the pick -- no asserts.
+            if (_gfPair != null && !hookTarget)
                 EnsureTargetAgent(_gfPair);
 
             // ---------- legs: MARCH TO THE PAIR, nothing else ----------
@@ -385,7 +499,13 @@ namespace CombatAI
                     _gfStallSince = -1f;
                 else if (spd < AssistSpeed && _gfStallSince < 0f)
                     _gfStallSince = _brainClock;
-                if (CombatAiState.GfAssist && !_gfRigged && !_gfDefFixOn
+                // ai77 user directive: NO native-movement modification in 1v1
+                // -- only the 2v1 layer (translator/rig) may move the body.
+                // The assist is a 1v1 movement override, so it never arms in
+                // hook mode; the stall metric below keeps measuring how often
+                // native parks out of reach (the real fix is the native
+                // combat-range read replacing the MeleeReach heuristic).
+                if (CombatAiState.GfAssist && !hookTarget && !_gfRigged && !_gfDefFixOn
                     && _duelState == DuelState.Approach && CombatLive(_gfPair)
                     && pd > 0.95f * reach && pd <= AssistMaxR * reach
                     && ((_gfStallSince >= 0f && _brainClock - _gfStallSince >= AssistStallSeconds)
@@ -429,6 +549,30 @@ namespace CombatAI
                 }
                 else
                     _gfOutReachSince = -1f;
+
+                // ai77 native strike probe: sample native's own combat-range
+                // verdicts (eval_strike_windows bytes + the effective strike
+                // distance float) next to our pd/reach heuristic. strike= in
+                // GFSM-SUM is used/yes/no; [NRNG] lines are the validation
+                // evidence for the byte semantics (bounded budget).
+                if (hookTarget && CombatAiState.GfStrike && CombatLive(_gfPair))
+                {
+                    NativeStrikeProbe.StrikeRead sr = NativeStrikeProbe.Read(Agent);
+                    if (sr.Valid && sr.Fresh)
+                    {
+                        bool strikable = sr.CanStrike != 0 && sr.InReach != 0;
+                        if (strikable) _gsumStrikeYes++; else _gsumStrikeNo++;
+                        if (_gsumNrngLogs < 140 && _brainClock - _gfNrngAt >= 2f
+                            && pd <= 2.5f * reach)
+                        {
+                            _gfNrngAt = _brainClock;
+                            _gsumNrngLogs++;
+                            CombatAiLog.Log($"[NRNG] Agent #{Agent.Index}: pair=#{_gfPair.Index} pd={pd:F2} " +
+                                $"reach={reach:F2} ar={sr.AtkRange:F2} sd={sr.StrikeDist:F2} cs={sr.CanStrike} ir={sr.InReach} " +
+                                $"ia={sr.InAtkAct} th={sr.Threat} fr={(sr.Fresh ? 1 : 0)} state={_duelState}");
+                        }
+                    }
+                }
 
                 // 4z defender step-out (defmove): caught BETWEEN two
                 // attackers (spread > 110deg) -> slide out of their line.

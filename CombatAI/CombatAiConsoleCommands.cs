@@ -884,6 +884,22 @@ namespace CombatAI
             return r;
         }
 
+        // combatai.targethook [on|off|scan|status] -- NATIVE TARGET SCORING
+        // (the "weights inside the native formula" approach): detours
+        // apply_crowd_adjustment (1.5.7 rva 0x691ea0) -- the last touch on
+        // every melee candidate's score -- so the FSM demand factor wins the
+        // native argmax through the NATIVE commit path (no SetTargetAgent
+        // asserts). Currently pass-through (x1.0) while the hook is
+        // validated. `scan` reports the resolved address only; `off`
+        // disposes the hook and clears the FSM demand table.
+        [CommandLineFunctionality.CommandLineArgumentFunction("targethook", "combatai")]
+        public static string TargetHook(List<string> args)
+        {
+            string r = NativeTargetScoring.HandleConsole(args);
+            CombatAiLog.Log("[CONSOLE] combatai.targethook " + string.Join(" ", args.ToArray()) + " -> " + r);
+            return r;
+        }
+
         // combatai.unlock [agent <idx>] — explicit target-lock RELEASE test via
         // the poked path (ReleaseCombatTarget: aiComp+0x19c=0 +0x1304=-1 then
         // SetTargetAgent(null) + auto-select off). Requires the nativehook
