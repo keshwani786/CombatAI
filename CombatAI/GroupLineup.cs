@@ -28,6 +28,9 @@ namespace CombatAI
         public static bool Armed;
 
         private const float StageBackMeters = 5f;
+        private const float AdvancePauseLag = 0.85f;
+        private const float AdvanceResumeLag = 0.65f;
+        private const float AdvancePauseBudget = 3f;
 
         // Per-slot table (parallel arrays, index into _agents of team t).
         private sealed class Line
@@ -38,7 +41,8 @@ namespace CombatAI
             public Vec2 Facing;                              // unit dir toward enemy line
             public Vec2 Centre;
             public float Adv;                                // lockstep progress 0..StageBack
-            public float PausedFor;                          // seconds the line has been waiting on a straggler
+            public bool AdvancePaused;
+            public float AdvancePausedFor;                   // cumulative pause budget spent in this advance
             public int CounterOf(int i) => OppSlot(i);
             public Line Opp;
             public int OppSlot(int i)                        // mirrored lateral index
@@ -141,7 +145,8 @@ namespace CombatAI
                         Phase = Ph.Advance;
                         _phaseAt = brainClock;
                         _a.Adv = _b.Adv = 0f;
-                        _a.PausedFor = _b.PausedFor = 0f;
+                        _a.AdvancePaused = _b.AdvancePaused = false;
+                        _a.AdvancePausedFor = _b.AdvancePausedFor = 0f;
                         _advDoneAt = -1f;
                         Log($"[GLINE] phase=Advance t={brainClock:F1}");
                     }
@@ -272,8 +277,7 @@ namespace CombatAI
                 }
         }
 
-        // Lockstep: the line pauses while its worst straggler is >0.6m behind
-        // its moving goal so nobody is left behind or stretched.
+        // Lockstep goals use hysteresis and a finite catch-up budget per line.
         private static void TickAdvance(float dt, float brainClock)
         {
             TickAdvanceLine(_a, dt);
@@ -283,9 +287,9 @@ namespace CombatAI
                 _advDoneAt = brainClock;
             // Agents decelerate to a crawl near the slot and can park ~0.4-0.6 m
             // short (input-vector deadzone), so 0.35 m never arrives. Accept 0.7 m,
-            // and never wait on stragglers longer than 6 s (or 45 s total).
+            // and never wait on stragglers longer than 3 s (or 45 s total).
             bool arrived = advDone && AllArrived(0.7f);
-            bool graceOver = advDone && brainClock - _advDoneAt > 6f;
+            bool graceOver = advDone && brainClock - _advDoneAt > 3f;
             bool advTimeout = brainClock - _phaseAt > 45f;
             if (arrived || graceOver || advTimeout)
             {
@@ -301,12 +305,22 @@ namespace CombatAI
 
         private static void TickAdvanceLine(Line l, float dt)
         {
-            float maxLag = MaxLag(l);
-            // A straggler pauses the line, but never longer than 3 s in a row
-            // (a stuck agent must not freeze both lines for the whole fight).
-            if (maxLag < 0.6f) l.PausedFor = 0f; else l.PausedFor += dt;
-            if ((maxLag < 0.6f || l.PausedFor > 3f) && l.Adv < StageBackMeters)
-                l.Adv = MathF.Min(StageBackMeters, l.Adv + CombatAiState.GroupSpeedMeters * dt);
+            if (l.Adv >= StageBackMeters) return;
+
+            if (l.AdvancePausedFor < AdvancePauseBudget)
+            {
+                float lag = MaxLag(l);
+                // Do not re-pause at the same threshold that resumes the line.
+                l.AdvancePaused = l.AdvancePaused ? lag > AdvanceResumeLag : lag >= AdvancePauseLag;
+                if (l.AdvancePaused)
+                {
+                    l.AdvancePausedFor += dt;
+                    if (l.AdvancePausedFor < AdvancePauseBudget) return;
+                    l.AdvancePaused = false;
+                }
+            }
+
+            l.Adv = MathF.Min(StageBackMeters, l.Adv + CombatAiState.GroupSpeedMeters * dt);
         }
 
         private static float MaxLag(Line l)

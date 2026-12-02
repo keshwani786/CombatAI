@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using EasyHook;
 using TaleWorlds.MountAndBlade;
 
@@ -44,7 +45,7 @@ namespace CombatAI
     //   combatai.targethook scan   - locate + report only
     //   combatai.targethook status - full state line
     // =====================================================================
-    public static class NativeTargetScoring
+    public static partial class NativeTargetScoring
     {
         // ---- verified offsets ----
         private const int AgentOffIndex    = 0x10;   // agent record: own index
@@ -78,7 +79,20 @@ namespace CombatAI
         // inside the detour on AI-tick threads -- aligned int reads are
         // atomic; a torn demand at worst picks the wrong candidate one tick.
         private static readonly int[] _fsmDemand = new int[MaxAgents];
+        private static int[] _testDemand = new int[MaxAgents];
+        private static int[] _testScoreLines = new int[MaxAgents];
         private static int _demandCount;
+
+        internal static void SetTestDemand(int idx, int want)
+        {
+            if (idx < 0 || idx >= MaxAgents || Volatile.Read(ref _testDemand[idx]) == want) return;
+            Interlocked.Exchange(ref _testScoreLines[idx], 0);
+            NativeTargetTrace.ResetBudget(idx);
+            Volatile.Write(ref _testDemand[idx], want);
+        }
+
+        internal static int ReadTestDemand(int idx) => idx >= 0 && idx < MaxAgents
+            ? Volatile.Read(ref _testDemand[idx]) : -1;
 
         // ---- bounded [NTSCORE] logging ----
         // First-score lines get their OWN budget: demand lines used to share
@@ -133,7 +147,11 @@ namespace CombatAI
 
         public static void ClearDemandAll()
         {
-            for (int i = 0; i < MaxAgents; i++) _fsmDemand[i] = -1;
+            for (int i = 0; i < MaxAgents; i++)
+            {
+                _fsmDemand[i] = -1;
+                SetTestDemand(i, -1);
+            }
             _demandCount = 0;
         }
 
@@ -406,7 +424,7 @@ namespace CombatAI
                     return s;
                 int selfIdx = *(int*)(self + AgentOffIndex);
                 int candIdx = *(int*)((byte*)candAgent.ToPointer() + AgentOffIndex);
-                if (selfIdx < 0 || selfIdx >= MaxAgents)
+                if (selfIdx < 0 || selfIdx >= MaxAgents || candIdx < 0 || candIdx >= MaxAgents)
                     return s;
                 _hits++;
                 if (_seenAgents[selfIdx] == 0)
@@ -419,6 +437,28 @@ namespace CombatAI
                         NsLog($"[NTSCORE] first score agent#{selfIdx} cand#{candIdx} base={baseScore:F2} adj={s:F2}");
                     }
                 }
+                if (SpreadJoinCacheTest && NativeTargetTrace.TryJoinCacheScore(aiComp, candIdx, baseScore, s, out float key))
+                    return key;
+                if (CombatAiState.TargetHookTest && CombatAiState.GfTargetHook)
+                {
+                    int test = Volatile.Read(ref _testDemand[selfIdx]);
+                    SpreadMode mode = CurrentSpreadMode;
+                    if (mode != SpreadMode.Off)
+                        return mode == SpreadMode.Score && test == SpreadParticipant ? SpreadScore((byte*)aiComp.ToPointer(), self,
+                            (byte*)candAgent.ToPointer(), selfIdx, candIdx, s) : s;
+                    if (test >= 0)
+                    {
+                        if (candIdx != test) return s;
+                        float output = s > 0f ? (baseScore > 0f ? baseScore : s) * FsmDemandMul : s;
+                        if (s > 0f) _forced++;
+                        long eval = NativeTargetTrace.RecordScore(aiComp, test, output);
+                        if (Volatile.Read(ref _testScoreLines[selfIdx]) < 8
+                            && Interlocked.Increment(ref _testScoreLines[selfIdx]) <= 8)
+                            NsLog($"[THSCORE] agent=#{selfIdx} want=#{test} base={baseScore:G9} adj={s:G9} returned={output:G9} boosted={(s > 0f ? 1 : 0)} eval={eval}");
+                        return output;
+                    }
+                }
+                if (CombatAiState.ManagedChargeTargets) return s;
                 int want = _fsmDemand[selfIdx];
                 if (want >= 0 && want == candIdx && s > 0f)
                 {

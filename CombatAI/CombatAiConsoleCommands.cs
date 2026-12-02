@@ -900,6 +900,91 @@ namespace CombatAI
             return r;
         }
 
+        // combatai.chargetarget [on|off] -- managed native-inspired Charge
+        // targeting replica. FSM target logic stays off; movement/attacks remain native.
+        [CommandLineFunctionality.CommandLineArgumentFunction("chargetarget", "combatai")]
+        public static string ChargeTargetCmd(List<string> args)
+        {
+            string a = args.Count > 0 ? args[0].Trim().ToLowerInvariant() : "";
+            string r;
+            if (a == "on")
+            {
+                CombatAiState.DisableTargetHookTest();
+                CombatAiState.OverrideEnabled = true;
+                CombatAiState.ManagedChargeTargets = true;
+                r = "chargetarget: ON -- managed targeting; group FSM off; native movement/attacks.";
+            }
+            else if (a == "off")
+            {
+                CombatAiState.ManagedChargeTargets = false;
+                r = "chargetarget: OFF -- managed targeting disabled; automatic target selection restores next tick.";
+            }
+            else if (a == "" || a == "status")
+            {
+                r = $"chargetarget is {(CombatAiState.ManagedChargeTargets ? "ON" : "OFF")}. Usage: combatai.chargetarget [on|off]";
+            }
+            else
+                r = "chargetarget: rejected. Usage: combatai.chargetarget [on|off]";
+            CombatAiLog.Log("[CONSOLE] combatai.chargetarget " + string.Join(" ", args.ToArray()) + " -> " + r);
+            return r;
+        }
+
+        // combatai.targethooktest [on|score|spread|spread-eval|spread-path|spread-join|spread-join-swap|spread-join-cache|off] -- isolated
+        // tests: on prefers a valid cached candidate at the evaluator output;
+        // score preserves the previous victim-demand experiment; spread uses
+        // only the native score detour for the fixed 2v1 peel rule; spread-eval
+        // uses the evaluator output only for already native path-state-1
+        // candidates; spread-path validates one cached state-0 candidate with
+        // native navmesh_check without rescoring; spread-join is the active
+        // native pick override for arena FIGHT and foot-melee Charge; spread-join-cache adds bounded cache admission; spread-join-swap adds coordinated swap allowance. Off = the
+        // group fight behaves exactly as before.
+        [CommandLineFunctionality.CommandLineArgumentFunction("targethooktest", "combatai")]
+        public static string TargetHookTestCmd(List<string> args)
+        {
+            string a = args.Count > 0 ? args[0].Trim().ToLowerInvariant() : "";
+            string r;
+            if (a == "on" || a == "score" || a == "spread" || a == "spread-join-swap" || a == "spread-join-cache" || a == "spread-join" || a == "spread-path" || a == "spread-eval")
+            {
+                CombatAiState.ManagedChargeTargets = false;
+                NativeTargetTrace.ResetJoin();
+                NativeTargetScoring.CurrentSpreadMode = a == "spread-join-swap" ? NativeTargetScoring.SpreadMode.JoinSwap :
+                    a == "spread-join-cache" ? NativeTargetScoring.SpreadMode.JoinCache :
+                    a == "spread-join" ? NativeTargetScoring.SpreadMode.Join :
+                    a == "spread-path" ? NativeTargetScoring.SpreadMode.Path :
+                    a == "spread-eval" ? NativeTargetScoring.SpreadMode.Eval :
+                    a == "spread" ? NativeTargetScoring.SpreadMode.Score : NativeTargetScoring.SpreadMode.Off;
+                NativeTargetTrace.PreferEvaluatorPick = a == "on";
+                CombatAiState.GfTargetHook = true;
+                CombatAiState.TargetHookTest = true;
+                r = a == "spread-join-swap"
+                    ? "targethooktest: ON (spread join/peel + coordinated swap) -- cache admission enabled; see [THSWAP]."
+                    : a == "spread-join-cache"
+                    ? "targethooktest: ON (spread join/peel + cache admission) -- active native join/peel with bounded cache admission; see [THJOINCACHE] and [THJOIN]."
+                    : a == "spread-join"
+                    ? "targethooktest: ON (spread join/peel) -- active native pick override for arena FIGHT and foot-melee Charge; see [THJOIN]."
+                    : $"targethooktest: ON ({TargetHookTestMode()}) -- isolated after FIGHT; " +
+                    (NativeTargetScoring.SpreadEvaluatorTest ? "see [THSPREADEVAL], [THSPREADSTAGE], and [THSPREADLOCK]." :
+                        a == "spread" ? "see [THSPREAD] and [THSPREADLOCK]." : "see [THEVAL], [THSTAGE], and [THLOCK].");
+            }
+            else if (a == "off")
+            {
+                CombatAiState.DisableTargetHookTest();
+                r = "targethooktest: OFF -- disabled immediately; the normal primary path resumes next tick.";
+            }
+            else
+                r = $"targethooktest is {(CombatAiState.TargetHookTest ? $"ON ({TargetHookTestMode()})" : "OFF")}. Usage: combatai.targethooktest [on|score|spread|spread-eval|spread-path|spread-join|spread-join-swap|spread-join-cache|off]";
+            CombatAiLog.Log("[CONSOLE] combatai.targethooktest " + string.Join(" ", args.ToArray()) + " -> " + r);
+            return r;
+        }
+
+        private static string TargetHookTestMode() => NativeTargetScoring.SpreadJoinSwapTest ? "spread join/peel + coordinated swap" :
+            NativeTargetScoring.SpreadJoinCacheTest ? "spread join/peel + cache admission" :
+            NativeTargetScoring.SpreadJoinTest ? "spread join/peel" :
+            NativeTargetScoring.SpreadPathTest ? "spread native path" :
+            NativeTargetScoring.SpreadEvaluatorTest ? "spread evaluator" :
+            NativeTargetScoring.SpreadTest ? "spread score only" :
+            NativeTargetTrace.PreferEvaluatorPick ? "evaluator preference" : "score only";
+
         // combatai.unlock [agent <idx>] — explicit target-lock RELEASE test via
         // the poked path (ReleaseCombatTarget: aiComp+0x19c=0 +0x1304=-1 then
         // SetTargetAgent(null) + auto-select off). Requires the nativehook

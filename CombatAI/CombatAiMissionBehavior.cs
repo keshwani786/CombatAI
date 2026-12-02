@@ -149,6 +149,8 @@ namespace CombatAI
         public static bool GfDefmove = true;     // defender 2v1 step-out correction via the translator
         public static bool GfSwap = true;        // coordinated target swaps + cover handoffs
         public static bool GfTargetHook = true;  // native target formula hook (NativeTargetScoring): native picks, FSM demand via score factor
+        public static volatile bool TargetHookTest = false; // TEST: whole team A demands one victim in team B and vice versa -- proves native-side target control (additive, nothing removed)
+        internal static volatile bool ManagedChargeTargets;
         public static bool GfRig2v1 = true;      // rigged 2v1 control (defender keeps attackers in view)
         public static bool GfAssist = true;      // closing assist when native stalls outside our reach
         public static bool GfStrike = true;      // native strike bytes (aiComp+0xdc/+0xdd) loosen the attack-start range gate
@@ -311,7 +313,7 @@ namespace CombatAI
         public static float GroupSpacingMeters = 0.9f;  // in-line spacing (shoulder to shoulder)
         public static float GroupFightGapMeters = 1.2f; // line gap once the fight starts (lines step in)
         public static float GroupLeashMeters = 0.9f;    // max drift from the line slot before returning
-        public static float GroupWaitSeconds = 10f;     // standoff before the fight
+        public static float GroupWaitSeconds = 1.5f;    // standoff before the fight (was 10s ceremony -- test cycles should be quick: lines closed = fight)
         public static float GroupSpeedMeters = 1.6f;    // lockstep advance speed
         // ---- stage-2 free-target fight knobs (persistent) ----
         public static float GroupThreatRangeMeters = 3.2f;  // threat-candidate range (clamp 1.5..8)
@@ -475,11 +477,21 @@ namespace CombatAI
         public static FaceFrameWriterT FaceFrameWriter = FaceFrameWriterT.Frame;
         public static FaceFrameMoveT FaceFrameMove = FaceFrameMoveT.Off;
 
+        internal static void DisableTargetHookTest()
+        {
+            TargetHookTest = false;
+            NativeTargetScoring.CurrentSpreadMode = NativeTargetScoring.SpreadMode.Off;
+            NativeTargetTrace.PreferEvaluatorPick = false;
+            NativeTargetTrace.ResetJoin();
+        }
+
         // combatai.disable / Ctrl+Shift+K off: full stop -- every test mode
         // off plus the same cleanup their own off-branches run (spar indices
         // back to -1, group EngagementMap.Reset()).
         public static void DisableAllModes()
         {
+            ManagedChargeTargets = false;
+            DisableTargetHookTest();
             DuelMode = false;
             DefenseOnly = false;
             SparMode = false;
@@ -729,7 +741,7 @@ namespace CombatAI
             {
                 EngagementMap.Tick(dt, Mission);
                 GroupFormationAdvance.Tick(dt, Mission);
-                if (CombatAiState.GroupNativeTarget)
+                if (CombatAiState.GroupNativeTarget && !ManagedChargeTargeting.ArenaActive(Mission))
                 {
                     CombatAiOverrideComponent.GfBuildTargetCounts(Mission);   // once per frame: allies-on-target + enemies-on-me maps (4x)
                     CombatAiOverrideComponent.GfSumTick(Mission);             // [GFSM-SUM] 10s aggregate (4w)
@@ -745,6 +757,8 @@ namespace CombatAI
                 TryArmPendingArenaFight();
             if (CombatAiState.ArenaFightActive)
                 TickArenaRoster(dt);
+            if (NativeTargetScoring.SpreadJoinTest && CombatAiState.TargetHookTest)
+                NativeTargetTrace.UpdateJoin(Mission);
             if (CombatAiState.DuoAttackMode)
                 ArenaDuoCoordinator.Tick(dt, Mission);
             else if (_armedByArena && CombatAiState.SparMode)
@@ -771,10 +785,12 @@ namespace CombatAI
             // public settable property and is exactly what MissionMainAgent-
             // Controller writes EVERY FRAME for the player, so we drive our
             // desired flag into it here, every frame, on the main thread.
+            _managedChargeTargets.ReleaseOutOfScope(Mission);
             foreach (KeyValuePair<int, CombatAiOverrideComponent> kv in _components)
             {
                 kv.Value.DrivePerFrame(dt);
             }
+            _managedChargeTargets.Tick(Mission);
 
             if (CombatAiState.GodMode)
             {
@@ -846,6 +862,8 @@ namespace CombatAI
             {
                 _components.Remove(affectedAgent.Index);
                 NativeTargetGuard.UnmarkReleased(affectedAgent);
+                NativeTargetScoring.SetTestDemand(affectedAgent.Index, -1);
+                _managedChargeTargets.Forget(affectedAgent);
             }
         }
 
@@ -905,6 +923,8 @@ namespace CombatAI
             NativeTargetGuard.ClearWatch();   // released-agent watchdog dies with the mission
             NativeSteerOverride.ClearRegistry();   // steer channel keys die with the mission
             NativeTargetScoring.ClearDemandAll();  // FSM demands die with the mission
+            NativeTargetTrace.ResetJoin();
+            _managedChargeTargets.Reset();
             // Arena fight teardown: put AO's MCM counts back and clear every
             // flag we armed -- a stale SparMode index would drive the wrong
             // agent in a later mission, and a lingering DuelMode surprises
@@ -949,6 +969,7 @@ namespace CombatAI
         // exist, then arms the mode the arena menu asked for. This is the
         // "detect who is fighting" half of the integration -- no combatai.spar
         // indices needed; guards/townsmen are never in _participantAgents.
+        private readonly ManagedChargeTargeting _managedChargeTargets = new ManagedChargeTargeting();
         private readonly List<int> _arenaPartBuf = new List<int>(8);
         private bool _armedByArena;  // OnRemoveBehavior only resets modes we actually armed
         private static int _hitAtkLogCount;  // [HIT-ATK] budget (Session 62)
@@ -1280,7 +1301,7 @@ namespace CombatAI
             // Spam counter: the PLAYER's blow landed on one of OUR driven agents --
             // a Blocked/Parried result may trigger the armed master strike / clinch.
             if (affectorAgent != null && affectorAgent.IsMainAgent
-                && affectedAgent != null
+                && affectedAgent != null && !ManagedChargeTargeting.ArenaActive(Mission)
                 && _components.TryGetValue(affectedAgent.Index, out CombatAiOverrideComponent counterComp))
             {
                 counterComp.NoteSpamSwingResult(attackCollisionData.CollisionResult);   // stamp the run first

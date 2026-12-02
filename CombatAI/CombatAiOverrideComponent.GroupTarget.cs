@@ -1365,7 +1365,8 @@ namespace CombatAI
             _gfLookValid = false;
             bool attacking = _duelState == DuelState.Windup || _duelState == DuelState.FeintReady
                 || _duelState == DuelState.FeintCancel || _duelState == DuelState.Release;
-            bool layer = CombatAiState.GroupNativeTarget && _gfLayerActive;
+            bool layer = CombatAiState.GroupNativeTarget && _gfLayerActive
+                && !CombatAiState.TargetHookTest;   // pure target test: no free look
             bool needLock = attacking && !(layer
                 && _attackDir != Agent.MovementControlFlag.AttackUp
                 && _attackDir != Agent.MovementControlFlag.AttackDown);

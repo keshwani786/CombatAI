@@ -12,10 +12,11 @@ scales with the situation:
 - **2v1** — a defender layer: the outnumbered agent targets only the enemies
   attacking it, keeps them in view with a free camera, defends first, while
   coordinated attacker positioning keeps it from being surrounded.
-- **Group fights** — fluid, coordinated target selection (swaps, cover
-  handoffs, an attackers-per-target cap, "enemy on me" priority) layered on
-  native targeting and movement, plus sudden quick-switch attacks that are
-  harder to defend than a swing from a known target.
+- **Group fights / Charge targeting** — coordinated target selection research.
+  The current experimental path is a managed Charge target planner that writes
+  targets through the public API while native movement, facing, attacks and
+  defense remain authoritative. Older group FSM/rig layers and native-target
+  hook experiments remain in the tree as opt-in/reference implementations.
 
 .NET Framework 4.7.2 · Harmony 2 · MCM v5 · builds against the installed game's
 TaleWorlds.* assemblies; output is a module DLL.
@@ -71,10 +72,22 @@ TaleWorlds.* assemblies; output is a module DLL.
 - `ArenaOverhaulBridge.cs`, `ArenaTeamPracticePatch.cs`, `ArenaShieldPatch.cs`,
   `CombatAiArenaBehavior.cs` — arena integration.
 
+**Managed Charge targeting (experimental)**
+- `ManagedChargeTargetPlanner.cs` — pure team-level target planner: candidate
+  ranking, bilateral crossed-pair exchange, bounded 2v1 peel, close-front
+  join veto.
+- `ManagedChargeTargeting.cs` — mission-thread snapshot, reach/path validation,
+  target publication and scope ownership. Enabled with `combatai.chargetarget`;
+  native locomotion and combat actions are intentionally left in charge.
+
 **Native hooks & misc**
 - `NativeSteerOverride.cs`, `NativeTargetGuard.cs`,
   `CombatAiOverrideComponent.CbTarget.cs` — custom-battle native target
   replica and a target-release guard.
+- `NativeTargetScoring.cs`, `NativeTargetScoring.Spread.cs`,
+  `NativeTargetTrace*.cs`, `NativeCacheAdmission.cs`, `JoinSwapPolicy.cs` —
+  opt-in native targeting hook/tracing experiments kept for comparison; they
+  are not the default targeting path.
 - `CombatAiConsoleCommands.cs` — `combatai.*` console commands (mode toggles,
   group size, per-feature switches).
 - `MasterStrikesBridge.cs`, `MasterStrikesCompat.cs`,

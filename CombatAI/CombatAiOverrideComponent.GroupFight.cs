@@ -368,11 +368,12 @@ namespace CombatAI
                     || _duelState == DuelState.FeintReady
                     || _duelState == DuelState.FeintCancel
                     || _duelState == DuelState.Release;
-                bool rigDef = CombatAiState.GfRig2v1 && _gfDefenderActive
+                bool rigDef = CombatAiState.GfRig2v1 && !CombatAiState.TargetHookTest
+                    && _gfDefenderActive
                     && _gfAttOnMe == 2 && _gfAtk.Count >= 2
                     && CombatLive(_gfAtk[0]) && CombatLive(_gfAtk[1]);
                 Agent rigD = null, rigOther = null;
-                if (!rigDef && CombatAiState.GfRig2v1 && !_gfLayerActive
+                if (!rigDef && CombatAiState.GfRig2v1 && !CombatAiState.TargetHookTest && !_gfLayerActive
                     && CombatLive(_gfPair) && !GfAssign.ContainsKey(Agent.Index)
                     && GfEnemyOn.TryGetValue(_gfPair.Index, out int te2) && te2 == 2)
                 {
@@ -396,7 +397,7 @@ namespace CombatAI
                         : rigRoleNow == 1 ? "rig-on defender" : "rig-on attacker",
                         _gfPair, rigDef && _gfAtk.Count > 0 ? _gfAtk[0] : rigD);
                 }
-                _gfTranslating = _gfLayerActive && !_gfRigged;
+                _gfTranslating = _gfLayerActive && !_gfRigged && !CombatAiState.TargetHookTest;
                 Vec2 intent = _brainClock - _nativeWorldMoveAt <= IntentExpireSeconds
                     ? _nativeWorldMove : Vec2.Zero;
                 _rigGoal = _gfTranslating ? intent : Vec2.Zero;
@@ -567,9 +568,12 @@ namespace CombatAI
                         {
                             _gfNrngAt = _brainClock;
                             _gsumNrngLogs++;
+                            int ownPid, candPid;
+                            bool pidOk = NativeStrikeProbe.ReadPairIds(Agent, _gfPair, out ownPid, out candPid);
                             CombatAiLog.Log($"[NRNG] Agent #{Agent.Index}: pair=#{_gfPair.Index} pd={pd:F2} " +
                                 $"reach={reach:F2} ar={sr.AtkRange:F2} sd={sr.StrikeDist:F2} cs={sr.CanStrike} ir={sr.InReach} " +
-                                $"ia={sr.InAtkAct} th={sr.Threat} fr={(sr.Fresh ? 1 : 0)} state={_duelState}");
+                                $"ia={sr.InAtkAct} th={sr.Threat} fr={(sr.Fresh ? 1 : 0)} state={_duelState} " +
+                                $"pid={(pidOk ? ownPid + "/" + candPid + (ownPid == candPid && ownPid >= 0 ? "=MATCH" : "") : "-")}");
                         }
                     }
                 }
@@ -707,6 +711,190 @@ namespace CombatAI
                 if (d < bd) { bd = d; best = a; }
             }
             return best;
+        }
+
+        private float _thTestLogAt;
+        private int _thTestLastWant = -2;
+        private int _thTestLines;
+        private bool DriveTargetHookTest()
+        {
+            bool managed = ManagedChargeTargeting.ArenaActive(Agent.Mission);
+            if ((!managed && !CombatAiState.TargetHookTest) || !CombatAiState.GroupFightMode || !CombatAiState.GroupFree
+                || GroupLineup.Phase != GroupLineup.Ph.Fight || !Agent.IsAIControlled || !Agent.IsHuman
+                || Agent.HasMount || !IsEligibleForTestModes())
+            {
+                if (_targetHookTestNative)
+                {
+                    NativeTargetScoring.SetTestDemand(Agent.Index, -1);
+                    _targetHookTestNative = false;
+                }
+                return false;
+            }
+            if (!_targetHookTestNative)
+            {
+                _targetHookTestNative = true;
+                _thTestLogAt = -1f;
+                _thTestLastWant = -2;
+                _thTestLines = 0;
+                if (_steerRegistered)
+                {
+                    NativeSteerOverride.Unregister(_steerChan);
+                    _steerRegistered = false;
+                }
+                _steerGroup = false;
+                if (_gfDemandSet) NativeTargetScoring.ClearFsmDemand(Agent.Index);
+                _gfDemandSet = false;
+                _gfDemandHold = null;
+                _gfLayerActive = _gfDefenderActive = _gfLookValid = _gfLookInit = _gfRigged = _gfTranslating = false;
+                _gfHookMode = false;
+                _gfPair = _forcedDuelTarget = _duelTarget = null;
+                _duelState = DuelState.Approach;
+                _handOffToNative = _freeTargetActive = _freeMarked = _freeStance = false;
+                NativeTargetGuard.UnmarkReleased(Agent);
+                SetAutoTargeting(true);
+                if (_targetFrameSet)
+                {
+                    Agent.ClearTargetFrame();
+                    Agent.DisableScriptedMovement();
+                    _targetFrameSet = false;
+                }
+                TorsoMoveCleanup();
+                if (_driveSpeedScaled || _dodgeSpeedRaised)
+                {
+                    Agent.SetMaximumSpeedLimit(-1f, isMultiplier: false);
+                    _driveSpeedScaled = _dodgeSpeedRaised = false;
+                }
+                if (_drivingMovementFlags) Agent.MovementFlags = Agent.MovementControlFlag.None;
+                _drivingMovementFlags = _nativeLocoWindow = false;
+                _desiredMovementFlag = Agent.MovementControlFlag.None;
+            }
+            if (managed || NativeTargetScoring.SpreadJoinTest) return true;
+            var m = Agent.Mission;
+            bool armed = CombatAiState.GroupNativeTarget && CombatAiState.GfTargetHook && NativeTargetScoring.EnsureArmed();
+            if (NativeTargetScoring.SpreadTest)
+            {
+                bool ready = armed && NativeTargetScoring.EnsureSpreadReady();
+                if (ready && NativeTargetScoring.SpreadEvaluatorTest) ready = NativeTargetTrace.EnsureSpreadEvaluatorArmed();
+                if (ready && NativeTargetScoring.SpreadPathTest) ready = NativeTargetTrace.EnsureSpreadPathArmed();
+                NativeTargetScoring.SetTestDemand(Agent.Index, ready ? NativeTargetScoring.SpreadParticipant : -1);
+                if (_thTestLines < 80 && (_thTestLastWant != NativeTargetScoring.SpreadParticipant || m.CurrentTime >= _thTestLogAt))
+                {
+                    _thTestLines++;
+                    _thTestLastWant = NativeTargetScoring.SpreadParticipant;
+                    _thTestLogAt = m.CurrentTime + 0.5f;
+                    int target = Agent.GetTargetAgent()?.Index ?? -1;
+                    CombatAiLog.Log($"[THSPREADLOCK] agent=#{Agent.Index} team={Agent.Team?.TeamIndex} active=#{target} armed={(ready ? 1 : 0)}");
+                }
+                return true;
+            }
+            if (armed) NativeTargetTrace.EnsureArmed();
+            int want = armed ? PickTestVictim(Agent, m)?.Index ?? -1 : -1;
+            NativeTargetScoring.SetTestDemand(Agent.Index, want);
+            if (_thTestLines < 80 && (_thTestLastWant != want || m.CurrentTime >= _thTestLogAt))
+            {
+                _thTestLines++;
+                _thTestLastWant = want;
+                _thTestLogAt = m.CurrentTime + 0.5f;
+                int target = Agent.GetTargetAgent()?.Index ?? -1;
+                CombatAiLog.Log($"[THLOCK] agent=#{Agent.Index} team={Agent.Team?.TeamIndex} want=#{want} active=#{target} armed={(armed ? 1 : 0)}");
+            }
+            return true;
+        }
+
+        // ---- targethooktest victim pick ----------------------------------
+        // The lowest-index alive AI-controlled rostered participant on a
+        // DIFFERENT team than the scorer. Deterministic and stable: while
+        // that agent lives every scorer on the opposing team resolves the
+        // same victim; on death the next-lowest index takes over (the demand
+        // table entry just moves -- native does the retarget). Selection is
+        // test configuration only; enforcement is entirely inside the native
+        // score detour. [THTEST] lines log victim changes per team (bounded).
+        private static readonly System.Collections.Generic.Dictionary<Team, int> _testVictimLog =
+            new System.Collections.Generic.Dictionary<Team, int>(4);
+        private static readonly System.Collections.Generic.Dictionary<Team, int> _testVictim =
+            new System.Collections.Generic.Dictionary<Team, int>(4);
+        private static readonly System.Collections.Generic.Dictionary<Team, float> _testVictimSince =
+            new System.Collections.Generic.Dictionary<Team, float>(4);
+
+        // STICKY victim (fix): remember the current victim per team and only
+        // roll forward when it is CONFIRMED gone -- agent dead, not active,
+        // or missing from the mission for a full ConfirmedGoneSeconds. A
+        // single-frame flicker (knockdown ragdoll, IsActive blip) no longer
+        // abandons a live victim, and the pick never rolls backward.
+        private const float ConfirmedGoneSeconds = 1.5f;
+
+        private static Agent PickTestVictim(Agent self, Mission m)
+        {
+            if (self == null || m == null)
+                return null;
+            Team myTeam = self.Team;
+            if (myTeam == null)
+                return null;
+            bool rostered = CombatAiState.ArenaRoster != null && CombatAiState.ArenaRoster.Count > 0;
+            // resolve the agent for an index (agent list walk -- tiny roster)
+            Agent OfIndex(int idx)
+            {
+                if (idx < 0) return null;
+                foreach (Agent a in m.Agents)
+                    if (a != null && a.Index == idx) return a;
+                return null;
+            }
+            Agent cur = null;
+            int curIdx;
+            float now = m.CurrentTime;
+            if (_testVictim.TryGetValue(myTeam, out curIdx))
+                cur = OfIndex(curIdx);
+            if (cur != null)
+            {
+                bool alive = cur.IsActive() && cur.IsHuman && cur.Health > 0f && cur.IsAIControlled
+                    && cur.Team != null && cur.Team != myTeam
+                    && (!rostered || CombatAiState.ArenaRoster.Contains(curIdx));
+                if (!alive)
+                {
+                    float since;
+                    if (!_testVictimSince.TryGetValue(myTeam, out since))
+                        _testVictimSince[myTeam] = now;
+                    if (now - since >= ConfirmedGoneSeconds)
+                        cur = null;   // confirmed gone: allow a roll
+                    // else: keep demanding the flickering victim for now
+                }
+                else
+                    _testVictimSince.Remove(myTeam);
+            }
+            if (cur == null)
+            {
+                Agent best = null;
+                foreach (Agent a in m.Agents)
+                {
+                    if (a == null || !a.IsActive() || !a.IsHuman || a.Health <= 0f || !a.IsAIControlled)
+                        continue;
+                    if (a.Team == null || a.Team == myTeam)
+                        continue;
+                    if (rostered && !CombatAiState.ArenaRoster.Contains(a.Index))
+                        continue;
+                    if (best == null || a.Index < best.Index)
+                        best = a;
+                }
+                if (best != null)
+                {
+                    _testVictim[myTeam] = best.Index;
+                    _testVictimSince.Remove(myTeam);
+                }
+            }
+            curIdx = _testVictim.ContainsKey(myTeam) ? _testVictim[myTeam] : -1;
+            if (curIdx >= 0)
+            {
+                int prev;
+                if (!_testVictimLog.TryGetValue(myTeam, out prev) || prev != curIdx)
+                {
+                    _testVictimLog[myTeam] = curIdx;
+                    if (_testVictimLog.Count > 8)
+                        _testVictimLog.Clear();
+                    CombatAiLog.Log($"[THTEST] team{(myTeam == null ? "?" : myTeam.TeamIndex.ToString())} victim=#" +
+                        $"{curIdx} -- every enemy scorer demands this agent through the native detour");
+                }
+            }
+            return OfIndex(curIdx);
         }
 
         // Pair march (research 11 avoidance model): dir = at the pair; the

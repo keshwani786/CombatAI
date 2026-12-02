@@ -100,5 +100,35 @@ namespace CombatAI
             // would otherwise pass the !=0 tests as a false strikable.
             return r.Valid && r.Fresh && r.CanStrike != 0 && r.InReach != 0;
         }
+
+        // Pair-id match probe (session 6g): compute_basic_score doubles the
+        // score and adds +65/+7.5 when the candidate's agent-record +0x4fc
+        // equals the scorer's aiComp+0x2094 -- the assigned-opponent system.
+        // If arena fighters carry matched ids, that term dominates all
+        // relational scoring. Read-only, fail-closed (-2 = unreadable).
+        private const int AgentOffPairId  = 0x4fc;
+        private const int AiCompOffPairId = 0x2094;
+
+        internal static unsafe bool ReadPairIds(Agent self, Agent cand, out int ownId, out int candId)
+        {
+            ownId = -2; candId = -2;
+            try
+            {
+                if (self == null || cand == null)
+                    return false;
+                UIntPtr selfPtr = NativeTargetGuard.GetAgentPtr(self);
+                UIntPtr candPtr = NativeTargetGuard.GetAgentPtr(cand);
+                if (selfPtr == UIntPtr.Zero || candPtr == UIntPtr.Zero)
+                    return false;
+                byte* selfAi = *(byte**)(selfPtr + AgentOffAiComp).ToPointer();
+                if (selfAi == null)
+                    return false;
+                ownId = *(int*)(selfAi + AiCompOffPairId);
+                candId = *(int*)(candPtr + AgentOffPairId);
+                return true;
+            }
+            catch { }
+            return false;
+        }
     }
 }

@@ -629,6 +629,7 @@ namespace CombatAI
         // turn channel. Duel only.
         private UIntPtr _steerChan, _steerCtx;
         private bool _steerRegistered;
+        private volatile bool _targetHookTestNative;
         // Spar-defender steer (Session: steer-spar): same hook, different
         // policy. _steerSparDef = "this agent is the steered spar defender
         // this tick" -- read by ComputeDesiredFlag (rig-path force) and
@@ -1206,6 +1207,8 @@ namespace CombatAI
                 InterceptedEventFlagTicks++;
             if (movementFlag != Agent.MovementControlFlag.None)
                 InterceptedMovementFlagTicks++;
+
+            if (_targetHookTestNative) return;
 
             // One-shot hotkey-triggered sequence takes top priority over the continuous
             // console-toggled test modes below.
@@ -7169,6 +7172,8 @@ namespace CombatAI
                 }
                 return;
             }
+
+            if (DriveTargetHookTest()) return;
 
             // Stranded-cap restore: if a dodge step ended (or a mode switched
             // off mid-step), put the speed limit and locomotion input back --
