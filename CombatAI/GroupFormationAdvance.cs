@@ -99,7 +99,7 @@ namespace CombatAI
                 foreach (Agent a in m.Agents)
                 {
                     if (a == null || !a.IsActive() || a.Health <= 0f || !a.IsHuman
-                        || !a.IsAIControlled || a.HasMount)
+                        || a.IsMainAgent || a.HasMount)
                         continue;
                     if (!CombatAiState.ArenaRoster.Contains(a.Index))
                         continue;   // spawned fight participants only
@@ -194,7 +194,7 @@ namespace CombatAI
             foreach (Agent a in m.Agents)
             {
                 if (a == null || !a.IsActive() || a.Health <= 0f || !a.IsHuman
-                    || !a.IsAIControlled || a.HasMount)
+                    || a.IsMainAgent || a.HasMount)
                     continue;
                 Team t = a.Team;
                 if (t == null || !_teams.Contains(t))
@@ -291,7 +291,7 @@ namespace CombatAI
                 // disables the frame + any speed limit outright.
                 foreach (Agent a in m.Agents)
                 {
-                    if (a == null || !a.IsActive() || !a.IsHuman || !a.IsAIControlled)
+                    if (a == null || !a.IsActive() || !a.IsHuman || a.IsMainAgent)
                         continue;
                     if (a.Formation == null || a.Team == null || !_teams.Contains(a.Team))
                         continue;

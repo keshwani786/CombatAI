@@ -200,7 +200,11 @@ namespace CombatAI
         // fallback for modded kicks. A block does NOT stop a kick (guard
         // break + stagger): the answer is a hard LATERAL step, ~90% when
         // the kicker is in range and roughly facing us.
-        private const float KickEvadeChance = 0.90f;
+        private const float KickEvadeChance = 1f;   // kicks are always evaded when detected
+        private float _gfFlagDiagAt = -99f;     // group-flag diagnostic throttle
+        private int _gfFlagDiagCount;
+        private float _gfGateDiagAt = -99f;     // strike-gate diagnostic throttle
+        private int _gfGateDiagCount;           // strike-gate diagnostic cap
         private const float KickEvadeRange = 1.9f;
         private const float KickFacingDot = 0.35f;
 
@@ -218,7 +222,9 @@ namespace CombatAI
         private const float DodgeBlockHoldSeconds = 0.4f;   // how long the rule-3 plain block stays raised (covers the incoming hit window)
         private const float DodgeSquareOnFlipChance = 0.4f; // square-on UP/DOWN: chance to dodge the LESS-open side so the player can't pre-track it
         private const float DodgeSpeedMultiplier = 2.5f;    // raised speed cap during the step (locomotion-driven)
-        private const float DodgeClosingBiasSpeed = 2.0f;   // threat closing speed (m/s) that starts favoring side-steps
+        private const float DodgeClosingBiasSpeed = 2.0f;
+        private const int MaxGfDodgeLogs = 40;
+        private int _gfDodgeLogCount;   // threat closing speed (m/s) that starts favoring side-steps
         private const float DodgeCooldownSeconds = 2.5f;    // per-agent anti-spam
         // Evade folded into duel mode (Session 26, raised again in Session 27,
         // then again in Session 29 for aggressive testing of the new back-
@@ -379,6 +385,15 @@ namespace CombatAI
         private void EnsureTargetAgent(Agent t)
         {
             if (CombatAiState.LockThrashMode) return;   // thrash driver owns the slot
+            // FULL-BYPASS managed scope: no managed writes to the native target
+            // slot at all. The matrix (ManagedChargeTargeting) owns targeting;
+            // native auto-select maintains its own slot (never-null invariant);
+            // behavior reads the matrix, never the bank.
+            if (Agent?.Mission != null && ManagedChargeTargeting.ManagedScope(Agent.Mission))
+            {
+                IntendedTarget = CombatLive(t) ? t : null;
+                return;
+            }
             // CombatLive(t): a dying/removed target is written as null, so the
             // native slot is cleared early instead of dangling. If the slot
             // already holds a cleared target the identity compare mismatches
@@ -449,6 +464,10 @@ namespace CombatAI
         private void SetAutoTargeting(bool enabled)
         {
             if (enabled == !_autoTargetDisabled)
+                return;
+            // The managed Charge publisher owns this agent's target: never hand
+            // native auto-selection back underneath it (it releases on its own).
+            if (enabled && ManagedChargeTargeting.Owns(Agent))
                 return;
             _lastOp = "SetAutomaticTargetSelection";
             Agent.SetAutomaticTargetSelection(enabled);
@@ -1078,10 +1097,22 @@ namespace CombatAI
 
         // ---- Step dodge state ----
         private float _dodgeTime;               // >0 while the step is physically moving us
+        // Post-dodge body-ownership holdoff (brain-clock time). The animated
+        // dodge clips outlive _dodgeTime (0.45s window vs a ~0.6-0.8s clip at
+        // 1.25x playback), and the moment DodgeOwnsBody went false the march
+        // input writer reactivated mid-clip and beelined the agent straight
+        // back at its pair target -- the "dodges, then rubber-bands back to
+        // its place" bug. The holdoff covers the clip tail plus a short
+        // settle beat so the FSM can riposte/fight from the displaced
+        // position before the march resumes (the duel never writes
+        // locomotion input, which is why its dodges stick).
+        private float _dodgeBodyHoldUntil = -99f;
+        private const float DodgePostHoldSeconds = 0.5f;
         // A rule-3 plain block hold also runs on _dodgeTime but moves nothing --
         // it must NOT claim the legs (it zeroed the input vector at every
         // release-onset block while pre-raised blocks kept walking).
-        private bool DodgeOwnsBody => _dodgeTime > 0f && !_dodgeBlockOnly;
+        private bool DodgeOwnsBody => !_dodgeBlockOnly
+            && (_dodgeTime > 0f || _brainClock < _dodgeBodyHoldUntil);
         private float _dodgeCooldown;           // anti-spam between dodges
         private bool _dodgeSpeedRaised;         // SetMaximumSpeedLimit was raised for the step -- must restore
         private bool _driveSpeedScaled;         // run-pace scale applied while we drive -- must restore
@@ -1092,6 +1123,7 @@ namespace CombatAI
         private Vec2 _dodgeDir;                 // world-space step direction (normalized)
         private bool _dodgeIsBackStep;           // this dodge resolved to a backward step -- combine a block with it
         private bool _dodgeBlockOnly;            // rule 3: non-dodgeable attack -- plain mirrored block, no step/clip
+        private bool _kickRearmLatched;          // the current player-kick episode already re-armed one evade (no chain-retriggering off one long kick animation)
         private Agent.MovementControlFlag _dodgeDefendFlag; // mirrored block to combine on a back step only
         private bool _dodgedThisChain;          // at most one dodge per incoming swing chain
         private readonly HashSet<int> _evadeDodged = new HashSet<int>(); // evade mode: per-swing dedup
@@ -1295,8 +1327,12 @@ namespace CombatAI
                 // input channel too so this ~1Hz callback can't cancel the
                 // locomotion the per-frame writes are steering. Animated
                 // dodges are root-motion driven -- zero input instead so
-                // nothing fights the clip.
-                inputVector = DodgeOwnsBody && !_dodgeIsAnim ? _dodgeDir
+                // nothing fights the clip. The _dodgeDir passthrough is the
+                // LIVE step window only -- during the post-dodge holdoff
+                // (DodgeOwnsBody still true) the step is over and _dodgeDir
+                // is stale; _tmInputVec was zeroed at dodge start, so the
+                // channel stays empty through the settle beat.
+                inputVector = _dodgeTime > 0f && !_dodgeBlockOnly && !_dodgeIsAnim ? _dodgeDir
                     : _tmInputVec.LengthSquared > 0.0001f ? _tmInputVec : Vec2.Zero;
                 return;
             }
@@ -1496,8 +1532,34 @@ namespace CombatAI
                            || (!string.IsNullOrEmpty(a1name) && (a1name.Contains("kick") || a1name.Contains("bash")));
                 }
             }
+            // The PLAYER's kick must be seen even when our duel target is someone
+            // else: detection used to run against the duel target only, so an AI
+            // fighting another AI never evaded the player's kick at all.
+            Agent kickThreat = target;
+            if (!kickNow)
+            {
+                Agent main = Agent.Mission != null ? Agent.Mission.MainAgent : null;
+                if (main != null && main != Agent && main.IsActive() && Agent.IsEnemyOf(main))
+                {
+                    Agent.ActionCodeType mAct0 = main.GetCurrentActionType(0);
+                    bool mainKick = mAct0 >= Agent.ActionCodeType.Kick && mAct0 <= Agent.ActionCodeType.WeaponBash;
+                    if (!mainKick)
+                    {
+                        string mName = main.GetCurrentAction(0).GetName();
+                        mainKick = !string.IsNullOrEmpty(mName)
+                            && (mName.Contains("kick") || mName.Contains("bash"));
+                    }
+                    if (mainKick && (main.Position.AsVec2 - Agent.Position.AsVec2).Length <= KickEvadeRange * 2f)
+                    {
+                        kickNow = true;
+                        kickThreat = main;
+                    }
+                }
+            }
             bool kickEdge = kickNow && !_kickPrevActive;
             _kickPrevActive = kickNow;
+            if (!kickNow)
+                _kickRearmLatched = false;   // episode over: the next kick may re-arm one evade again
             if (kickEdge && _dodgeLogCount < MaxDodgeLogs)
             {
                 // Fires even when the evade gates reject it -- tells us
@@ -1681,6 +1743,22 @@ namespace CombatAI
                 || ownStage == Agent.ActionStage.AttackQuickReady
                 || ownStage == Agent.ActionStage.AttackRelease;
 
+            // An unblockable kick beats everything the brain can decide this
+            // tick: the evade runs BEFORE the brain, or a brain-decided block
+            // eats the second back-to-back kick.
+            float kickDistPre = kickThreat == target
+                ? flatDist
+                : (kickThreat.Position.AsVec2 - Agent.Position.AsVec2).Length;
+            if (kickEdge && CombatAiState.DodgeEnabled
+                && ownStage != Agent.ActionStage.AttackRelease
+                && kickDistPre <= KickEvadeRange && KickAimedAtUs(kickThreat)
+                && TryStartKickDodge(kickThreat))
+            {
+                if (kickThreat.IsMainAgent)
+                    PlayerCombatModel.MarkDefense(PlayerCombatModel.DefDodge);
+                return DodgeMoveFlag() | _dodgeDefendFlag;
+            }
+
             // DEFENSE BRAIN (Session 47): S1 hold-reaction + S2 feint-read run
             // every frame vs the player; they raise early guards through the
             // existing committed-block machinery below, or start a counter.
@@ -1728,17 +1806,6 @@ namespace CombatAI
             // for the spar defender too -- a kick is unblockable, so evading
             // is its only real answer; direction is the deterministic outer
             // side via SparForcedDodgeSide (no coin flip in spar).
-            if (kickEdge && CombatAiState.DodgeEnabled
-                && ownStage != Agent.ActionStage.AttackRelease
-                && flatDist <= KickEvadeRange && KickAimedAtUs(target)
-                && DuelRng.NextDouble() < KickEvadeChance
-                && TryStartKickDodge(target))
-            {
-                if (target.IsMainAgent)
-                    PlayerCombatModel.MarkDefense(PlayerCombatModel.DefDodge);
-                return DodgeMoveFlag() | _dodgeDefendFlag;
-            }
-
             // STEP DODGE: a committed release in reach gets answered with a
             // hard step instead of a block some share of the time -- one roll
             // per swing chain. Outnumbered defenders dodge more: making space IS
@@ -2267,8 +2334,47 @@ namespace CombatAI
                         // weapon-aware range boundaries) is the real combat
                         // range. When it says strikable, fall through into the
                         // attack evaluation instead of pushing gait forever.
-                        if (!(_gfHookMode && CombatAiState.GfStrike && NativeStrikeProbe.TargetStrikable(Agent)))
+                        // The probe reads native's strike-window bytes directly;
+                        // it does not need the target hook. Requiring _gfHookMode
+                        // here kept managed group fights out of attack range
+                        // forever: native parks agents beyond our reach guess, the
+                        // gate never opened, and the fighter only blocked.
+                        // Full gate visibility: log BOTH outcomes with every
+
+                        // input, bounded - feints and holds ONLY come from
+
+                        // behind this gate, so its state must never be
+
+                        // invisible again.
+
+                        NativeStrikeProbe.StrikeRead sr = NativeStrikeProbe.Read(Agent);
+
+                        bool gateOpen = CombatAiState.GfStrike && NativeStrikeProbe.TargetStrikable(Agent);
+
+                        if (CombatAiState.GroupFightMode && _brainClock - _gfGateDiagAt >= 2f
+
+                            && _gfGateDiagCount < 120)
+
+                        {
+
+                            _gfGateDiagAt = _brainClock;
+
+                            _gfGateDiagCount++;
+
+                            CombatAiLog.Log($"[GSW] Agent #{Agent.Index}: gate={(gateOpen ? "OPEN" : "closed")} " +
+
+                                $"gstrike={CombatAiState.GfStrike} d={flatDist:F2} reach={MeleeReach():F2} " +
+
+                                $"valid={sr.Valid} fresh={sr.Fresh} can={sr.CanStrike} in={sr.InReach} " +
+
+                                $"ar={sr.AtkRange:F2} sd={sr.StrikeDist:F2}");
+
+                        }
+
+                        if (!gateOpen)
+
                             return _approachGait;
+
                         _gsumStrikeUsed++;
                     }
 
@@ -2668,6 +2774,7 @@ namespace CombatAI
             _feintLogged = false;
             _feintChain++;
             _feintStreak++;   // Session 34: chains of feints arm the surprise quick
+            if (CombatAiState.GroupFightMode) _gsumFeints++;   // executed feint
             _vulnerableTimer = PostFeintVulnerableSeconds * FightScript.WindowScale;
             _duelState = DuelState.FeintCancel;
             _duelTimer = 0f;
@@ -2683,7 +2790,9 @@ namespace CombatAI
             // Defense-only test mode: never transition into an attack.
             if (CombatAiState.DefenseOnly)
                 return;
-            if (_steerGroup && CombatAiState.GroupNativeTarget)
+            // Count in managed group fights as well: the old gate (_steerGroup &&
+            // GroupNativeTarget) made the gauge read zero while the FSM ran.
+            if (CombatAiState.GroupFightMode)
                 _gsumAtk++;   // 4w [GFSM-SUM]
             // SPARFREE defender attack gate (ai30): a swing may START only
             // while the target is inside +/-SparDefAttackViewDeg of the
@@ -3324,6 +3433,38 @@ namespace CombatAI
         private Agent.MovementControlFlag TickDodgeStep(float dt)
         {
             _dodgeTime -= dt;
+            // Back-to-back kicks: the second kick must not be eaten by the first
+            // dodge's animation. In the tail of the current dodge, a player kick
+            // that is still incoming re-arms the evade immediately.
+            // One re-arm PER kick episode: the re-arm restarts _dodgeTime at
+            // full, so without the latch a single long kick animation re-fired
+            // the evade every time the window passed its halfway again (4
+            // clip restarts in 0.7s in ai136 -- the agent never completed one
+            // clean dodge). The latch clears as soon as no kick action is in
+            // progress, so a genuinely new kick can re-arm again.
+            if (!_dodgeBlockOnly && _dodgeTime < DodgeAnimSeconds * 0.5f)
+            {
+                Agent main = Agent.Mission != null ? Agent.Mission.MainAgent : null;
+                if (main != null && main != Agent && main.IsActive() && Agent.IsEnemyOf(main))
+                {
+                    Agent.ActionCodeType mAct0 = main.GetCurrentActionType(0);
+                    bool mainKick = mAct0 >= Agent.ActionCodeType.Kick && mAct0 <= Agent.ActionCodeType.WeaponBash;
+                    if (!mainKick)
+                    {
+                        string mName = main.GetCurrentAction(0).GetName();
+                        mainKick = !string.IsNullOrEmpty(mName) && (mName.Contains("kick") || mName.Contains("bash"));
+                    }
+                    if (!mainKick)
+                        _kickRearmLatched = false;
+                    else if (!_kickRearmLatched
+                        && (main.Position.AsVec2 - Agent.Position.AsVec2).Length <= KickEvadeRange
+                        && KickAimedAtUs(main) && TryStartKickDodge(main))
+                    {
+                        _kickRearmLatched = true;
+                        return DodgeMoveFlag() | _dodgeDefendFlag;
+                    }
+                }
+            }
             // Rule 3 block-hold: keep the mirrored guard raised for the
             // window -- no body displacement at all, just the Defend flag.
             if (_dodgeBlockOnly)
@@ -3362,13 +3503,21 @@ namespace CombatAI
 
         // Inside the group fight dodging is off -- every roll resolves to the
         // plain mirrored block (TryStartDodge's non-dodgeable path).
-        private bool GroupNoDodge => CombatAiState.GroupFightMode;
+        // Managed scope (fixed/managed matrix targeting) is the exception: the
+        // pairing there is a clean 1v1, so the duel dodge rules apply -- the
+        // mob-fight no-dodge rule was written for the legacy crowded group fight.
+        private bool GroupNoDodge => CombatAiState.GroupFightMode
+            && !ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission);
 
         // 4w mode predicate (nofeint toggle): gtnative group fight, any
         // AI agent -- NOT _steerGroup-bound (an agent whose steer isn't
         // armed yet still must not feint). Quick only via _gfForceQuick.
+        // Group fights allow at most two feint redirects per swing, then refuse --
+        // a third in a crowded fight is how a fighter eats a neighbour's swing.
+        private const int MaxGroupFeints = 2;
         private bool GroupNoFeint => CombatAiState.GroupFightMode
-            && CombatAiState.GroupNativeTarget && !Agent.IsMainAgent && CombatAiState.GfNofeint;
+            && CombatAiState.GroupNativeTarget && !Agent.IsMainAgent
+            && (CombatAiState.GfNofeint || _feintChain >= MaxGroupFeints);
 
         // 4w gap predicate (gap toggle): the steered gtnative pair fight
         // meters attacks -- mandatory breathe + in-reach/in-front starts.
@@ -3519,6 +3668,12 @@ namespace CombatAI
             // the clip's tail (which can outlive _dodgeTime) as a foreign
             // dodge and yield mid-recovery.
             _dodgeOwnedByUs = _dodgeIsAnim;
+            // The body stays dodge-owned through the clip tail + a settle
+            // beat (see _dodgeBodyHoldUntil). Zero the march input mirror so
+            // the callback reassert paths can't inject the pre-dodge beeline
+            // back into the channel mid-window.
+            _dodgeBodyHoldUntil = _brainClock + _dodgeTime + DodgePostHoldSeconds;
+            _tmInputVec = Vec2.Zero;
             // Any installed scripted pin anchors the body -- it would fight
             // the teleport, so the step clears it (same cleanup as a mode
             // switch). _sparPinSet/_legPinOwned flags: left as-is -- the spar
@@ -3940,13 +4095,21 @@ namespace CombatAI
         // TickDodgeStep fields/driver with the swing dodge.
         private bool TryStartKickDodge(Agent threat)
         {
-            if (Agent.HasMount || GroupNoDodge)
-                return false;
+            if (Agent.HasMount) return false;
+            // Group fight answers weapon attacks with blocks (GroupNoDodge stays in
+            // force for those), but a kick is unblockable -- so a PLAYER kick is
+            // evaded there too. This is the only dodge allowed in a group fight.
+            if (GroupNoDodge && !(threat != null && threat.IsMainAgent)) return false;
             _dodgeCooldown = DodgeCooldownSeconds;
             _dodgeIsAnim = false;
             _dodgeBlockOnly = false;
             _dodgeIsBackStep = false;
             _dodgeDefendFlag = Agent.MovementControlFlag.None; // never block a kick
+            if (GroupNoDodge && CombatAiState.GroupFightMode && _gfDodgeLogCount < MaxGfDodgeLogs)
+            {
+                _gfDodgeLogCount++;
+                CombatAiLog.Log($"[GFDODGE] Agent #{Agent.Index}: player kick evaded in group fight");
+            }
 
             int dirIdx;
             int forcedKick = SparForcedDodgeSide(out _);
@@ -3984,6 +4147,11 @@ namespace CombatAI
                 _dodgeSpeedRaised = true;
             }
             _dodgeOwnedByUs = _dodgeIsAnim;
+            // Same post-dodge body holdoff as the swing dodge: the clip tail
+            // outlives _dodgeTime -- without it the pair march beelines the
+            // agent back the instant the window ends (the rubber-band).
+            _dodgeBodyHoldUntil = _brainClock + _dodgeTime + DodgePostHoldSeconds;
+            _tmInputVec = Vec2.Zero;
             if (_targetFrameSet)
             {
                 _lastOp = "ClearTargetFrame(kickdodge)";
@@ -3999,6 +4167,7 @@ namespace CombatAI
                 CombatAiLog.Log($"[DODGE] Agent #{Agent.Index} ({Agent.Name}): vs #{threat.Index} ({threat.Name}) " +
                     $"kick-evade act={(_dodgeIsAnim ? act.GetName() : "locomotion-step")} side={(dirIdx == 1 ? "L" : "R")} dir=({_dodgeDir.x:F2},{_dodgeDir.y:F2}).");
             }
+            _kickRearmLatched = true;   // this kick episode has its evade -- no chain-retrigger off the same animation
             CombatAiState.OurDodgeStartCount++;
             return true;
         }
@@ -7068,6 +7237,13 @@ namespace CombatAI
             }
         }
 
+        // Agents whose target changes are owned by the group FSM pair drive
+        // (baseline follows the managed pick; excursions are FSM-owned). The
+        // managed targeting adopts the engine target for these instead of
+        // fighting the FSM with its own writes.
+        internal static readonly System.Collections.Concurrent.ConcurrentDictionary<int, bool> FsmDriven =
+            new System.Collections.Concurrent.ConcurrentDictionary<int, bool>();
+
         private const int MaxDuelLogs = 400;
         private static int _duelLogCount;
         private const int MaxDodgeLogs = 80;   // dedicated [DODGE] budget -- feint spam can't starve it
@@ -7288,8 +7464,15 @@ namespace CombatAI
             // attackers while the lock stays on the rig primary. Any window we
             // shouldn't steer (not driving, dodge step, native hand-off) drops
             // the membership so native steering resumes the same tick.
+            // FULL-BYPASS managed scope: the free camera steers EVERY driven
+            // group agent toward its matrix target -- the defender-layer
+            // restriction and the threat-median heading are experiment
+            // machinery the simple build does not use (user spec: face the
+            // target, no median look even when 2v1).
+            bool managedScopeSteer = Agent.Mission != null
+                && ManagedChargeTargeting.ManagedScope(Agent.Mission);
             bool steerDrive = steerActive && driving && !DodgeOwnsBody && !_handOffToNative
-                && (!_steerGroup || _gfLayerActive);   // 4x: free camera lives only inside the layer
+                && (!_steerGroup || _gfLayerActive || managedScopeSteer);   // 4x: free camera lives only inside the layer (managed scope excepted)
             bool steerWrote = false;
             if (steerDrive)
             {
@@ -7333,8 +7516,9 @@ namespace CombatAI
                     }
                     // Group pair fight free look: the threat-median heading
                     // replaces face-the-lock whenever GroupComputeLook armed
-                    // it (never armed while attacking).
-                    if (_steerGroup && _gfLookValid)
+                    // it (never armed while attacking). Managed scope keeps
+                    // face-the-target always (user spec: no median look).
+                    if (_steerGroup && _gfLookValid && !managedScopeSteer)
                         stDir = _gfLookDir;
                 }
                 if (stDir.LengthSquared > 0.0001f)
@@ -7519,8 +7703,13 @@ namespace CombatAI
                 && CombatAiState.GfNativemove && _gfLayerActive && !DodgeOwnsBody;
             bool gfRig = driving && _steerGroup && CombatAiState.GroupNativeTarget
                 && CombatAiState.GfNativemove && _gfRigged && !DodgeOwnsBody;   // 4aa rigged 2v1
+            // FULL-BYPASS managed scope: WE own the legs -- the march goal
+            // (PairMarchGoal on the matrix target) travels through the rig
+            // input writer below, so the native locomotion window must stay
+            // closed (one locomotion writer per tick, always).
             bool groupNativeMove = driving && _steerGroup && CombatAiState.GroupNativeTarget
-                && CombatAiState.GfNativemove && !gfTranslate && !gfRig && !DodgeOwnsBody;
+                && CombatAiState.GfNativemove && !gfTranslate && !gfRig && !DodgeOwnsBody
+                && !managedScopeSteer;
             if (groupNativeMove)
             {
                 _nativeLocoWindow = true;
@@ -8060,7 +8249,9 @@ namespace CombatAI
                             // +0x4a4 clobbered by SetMovementDirection: re-assert
                             // any vector the earlier locomotion writers set
                             // (a live dodge step's dir, else the mirrored vec).
-                            Vec2 reassert = DodgeOwnsBody && !_dodgeIsAnim ? _dodgeDir : _tmInputVec;
+                            // Live step window only for _dodgeDir -- same
+                            // holdoff reasoning as the input callback.
+                            Vec2 reassert = _dodgeTime > 0f && !_dodgeBlockOnly && !_dodgeIsAnim ? _dodgeDir : _tmInputVec;
                             if (reassert.LengthSquared > 0.0001f)
                             {
                                 _lastOp = "MovementInputVector(free-mdir)";
@@ -8478,6 +8669,28 @@ namespace CombatAI
                 return _desiredMovementFlag;
             }
 
+            // [GFLAG] why the group flag path did or did not run, bounded per
+            // agent: every FSM behaviour lives behind ComputeGroupPairFlag, and
+            // a silent gate here reads as "AI only blocks".
+            if (CombatAiState.GroupFightMode)
+            {
+                // Throttle on MISSION time: _brainClock only advances inside
+                // ComputeGroupFreeFightFlag, so a frozen clock made this fire
+                // once per agent and sample nothing but the pre-fight state.
+                float diagNow = Agent.Mission != null ? Agent.Mission.CurrentTime : 0f;
+                if (diagNow - _gfFlagDiagAt >= 3f && _gfFlagDiagCount < 60)
+                {
+                    _gfFlagDiagAt = diagNow;
+                    _gfFlagDiagCount++;
+                    CombatAiLog.Log($"[GFLAG] Agent #{Agent.Index}: eligible={eligible} " +
+                        $"melee={WieldsMeleeWeapon()} mount={Agent.HasMount} " +
+                        $"groupFree={CombatAiState.GroupFree} phase={GroupLineup.Phase} " +
+                        $"arenaActive={CombatAiState.ArenaFightActive} " +
+                        $"inRoster={CombatAiState.ArenaRoster.Contains(Agent.Index)} " +
+                        $"rosterN={CombatAiState.ArenaRoster.Count}");
+                }
+            }
+
             // GROUP FIGHT: whole-field combat AI -- EngagementMap assigns each
             // AI an untargeted enemy (mutual 1v1s), extras gang up, 3rd+
             // attacker flanks for the back. Agents engaging the player (or
@@ -8488,7 +8701,13 @@ namespace CombatAI
                 // Arena-armed group fight: pit spawns carry sheathed weapons --
                 // no-op unless ArenaFightActive (see EnsureArenaWeaponDrawn).
                 EnsureArenaWeaponDrawn();
-                if (WieldsMeleeWeapon() && !Agent.HasMount)
+                // ai26 measured melee=False for agents that were mid-attack: the
+                // weapon-info read is unreliable in this environment. The arena
+                // loadout is melee by construction (the shield patch forces
+                // Weapon0 = 1H melee), so there the check trusts the loadout.
+                // Field battles keep the strict read (archers must stay out).
+                bool meleeOk = WieldsMeleeWeapon() || CombatAiState.ArenaFightActive;
+                if (meleeOk && !Agent.HasMount)
                 {
                     _useAssignedThreats = true;
                     _pureReactiveDefense = false;
@@ -8714,7 +8933,17 @@ namespace CombatAI
             // drive non-participant AI either (same freeze); harmless outside
             // the arena since ArenaFightActive is only set by a menu arm.
             if (CombatAiState.ArenaFightActive && !CombatAiState.ArenaRoster.Contains(Agent.Index))
+            {
+                // Under managed Charge the drive gates on the managed per-agent
+                // scope (Charge order, melee, foot) instead of the roster: the
+                // roster's refresh lags or replaces the participant list, which
+                // silently killed the whole FSM layer while the fighters fought
+                // natively. Non-managed agents (master, guards) still fail here.
+                if (CombatAiState.ManagedChargeTargets
+                    && ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission))
+                    return true;
                 return false;
+            }
 
             // Group fight drives ALL AI humans on the field regardless of the
             // player-bubble range or hostility checks -- the whole point is a

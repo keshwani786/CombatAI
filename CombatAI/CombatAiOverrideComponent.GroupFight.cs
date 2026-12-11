@@ -43,7 +43,12 @@ namespace CombatAI
             // Steered pair fight (user spec): permanent counterpart lock +
             // native-steer facing. The free registry path below stays as the
             // fail-closed fallback for when the steer hook can't arm.
-            if (_steerGroup)
+            // The pair drive IS the group FSM (GfTargetTick -> _gfPair ->
+            // ComputeDuelFlag). It used to require the native-steer session,
+            // whose flag is set in DrivePerFrameCore AFTER the DriveTargetHookTest
+            // early-return - so under managed targeting it never became true and
+            // the whole FSM layer stayed dead. The managed scope routes here too.
+            if (_steerGroup || ManagedChargeTargeting.ManagedScope(Agent.Mission))
                 return ComputeGroupPairFlag(dt, m);
             GroupEngagement.Housekeep(m, _brainClock);
             GroupEngagement.IncomingOn(m, Agent.Index, _brainClock, _gfIncoming);
@@ -184,7 +189,19 @@ namespace CombatAI
             // pending-pair/hysteresis path instead of SetTargetAgent writes.
             // Weight phase = pass-through (x1.0): the FSM pick still computes
             // every tick; only a DIVERGENT pick becomes a native-side demand.
-            bool hookTarget = CombatAiState.GroupNativeTarget && CombatAiState.GfTargetHook
+            // Entry proof: when this line appears, the pair drive - and with it
+            // the whole duel FSM - is executing for this agent.
+            if (_brainClock - _gfPairDiagAt >= 3f && _gfPairDiagCount < 60)
+            {
+                _gfPairDiagAt = _brainClock;
+                _gfPairDiagCount++;
+                CombatAiLog.Log($"[GPAIR] Agent #{Agent.Index}: pair drive running");
+            }
+            // Managed targeting owns target WRITES in its scope: the FSM follows
+            // the managed commit (nativePick) and must not demand targets or
+            // re-enable native auto-select.
+            bool managedOwnsTargets = ManagedChargeTargeting.ManagedScope(Agent.Mission);
+            bool hookTarget = !managedOwnsTargets && CombatAiState.GroupNativeTarget && CombatAiState.GfTargetHook
                 && NativeTargetScoring.EnsureArmed();
             bool wasHook = _gfHookMode;
             _gfHookMode = false;
@@ -192,8 +209,17 @@ namespace CombatAI
             {
                 GroupThreatScan(m);   // scan first: the weighted pick reads _gfLookScan/_gfNearest
                 Agent nativePick = null;
-                try { nativePick = Agent.GetTargetAgent(); }
-                catch { }
+                // FULL-BYPASS: in managed scope the "pick" is the MATRIX
+                // assignment, never the native bank. Attack/defense/facing/
+                // movement all follow _gfPair downstream, so this one source
+                // switch carries the whole behavior.
+                if (managedOwnsTargets)
+                    ManagedChargeTargeting.TryGetMatrixTarget(Agent, out nativePick);
+                else
+                {
+                    try { nativePick = Agent.GetTargetAgent(); }
+                    catch { }
+                }
                 Agent fsmPick = GfTargetTick(m, nativePick, hookTarget);   // what the FSM wants
                 if (hookTarget)
                 {
@@ -261,7 +287,8 @@ namespace CombatAI
                         // unmultiplied and can unseat the held target mid-
                         // fight (the x1000 must be present at every re-eval
                         // of the defender's cache, not just the first).
-                        NativeTargetScoring.SetFsmDemand(Agent.Index, held.Index);
+                        if (!CombatAiState.ManagedChargeTargets)
+                            NativeTargetScoring.SetFsmDemand(Agent.Index, held.Index);
                         _gfDemandSet = true;
                         _gfPair = held;
                     }
@@ -273,7 +300,26 @@ namespace CombatAI
                         // actually chose. ai76 bug: _gfPair was never written
                         // here -> null/stale pair -> ComputeDuelFlag skipped
                         // -> agents stood in reach without attacking.
-                        _gfPair = CombatLive(fsmPick) ? fsmPick : null;
+                        // Managed mode: the FSM has NO target pick at all. The
+                        // planner owns selection (mutual pairs, no greedy 2v1,
+                        // help, crossing vetoes, coordinated switches); the FSM
+                        // reads the managed commit and maintains only its
+                        // combat-layer state (defender detection, free camera).
+                        if (managedOwnsTargets)
+                        {
+                            _gfPair = CombatLive(nativePick) ? nativePick : null;
+                            int att = GfEnemyOn.TryGetValue(Agent.Index, out int an) ? an : 0;
+                            _gfAttOnMe = att;
+                            if (CombatAiState.GfDefender && att >= 2)
+                                _gfDefenderUntil = _brainClock + DefenderGraceSeconds;
+                            _gfDefenderActive = _brainClock < _gfDefenderUntil;
+                            _gfLayerActive = _gfDefenderActive;
+                            _gfLayerReason = _gfDefenderActive ? "defender" : "";
+                        }
+                        else
+                        {
+                            _gfPair = CombatLive(fsmPick) ? fsmPick : null;
+                        }
                         if (_gfDemandSet)
                         {
                             NativeTargetScoring.ClearFsmDemand(Agent.Index);
@@ -287,11 +333,40 @@ namespace CombatAI
                 {
                     if (wasHook)
                         SetAutoTargeting(false);   // back to the managed-lock model
-                    _gfPair = fsmPick;
+                    // Managed mode: the pair is ALWAYS the managed commit (the
+                    // engine target the planner wrote) -- including for an active
+                    // defender layer. GfTargetTick still runs and maintains the
+                    // combat-layer state (attacker count, defender detection,
+                    // layer reason), but its defender pick must not reach
+                    // EnsureTargetAgent: that write fought the managed publisher
+                    // every frame whenever the defender pick differed from the
+                    // planner's assignment (dfd9b91's managed branch sits under
+                    // `if (hookTarget)`, which is false whenever managed mode
+                    // owns targets, so the pair drive fell through to here).
+                    _gfPair = managedOwnsTargets
+                        ? (CombatLive(nativePick) ? nativePick : null)
+                        : fsmPick;
                 }
             }
             else
-                _gfPair = GroupPickTarget(m);
+            {
+                // combatai.gtnative off while managed Charge runs: the legacy
+                // anchor pick must not reach EnsureTargetAgent either -- the
+                // pair stays the managed commit, or the drive would fight the
+                // publisher's writes every frame.
+                Agent legacyPick = GroupPickTarget(m);
+                if (managedOwnsTargets)
+                {
+                    // FULL-BYPASS: the pair is the matrix assignment, not the bank.
+                    Agent commit = null;
+                    ManagedChargeTargeting.TryGetMatrixTarget(Agent, out commit);
+                    _gfPair = CombatLive(commit) ? commit : null;
+                }
+                else
+                    _gfPair = legacyPick;
+            }
+            MaybeDemandSwitch(m, ManagedChargeTargeting.ManagedScope(m));
+            TrackPlayerSpam(m);
             // Demand cleanup when the hook path is off this tick (hook
             // disarmed, mode left, non-gtnative branch): a stale demand
             // would keep forcing an old candidate.
@@ -313,6 +388,7 @@ namespace CombatAI
             // targethook: the score detour owns the pick -- no asserts.
             if (_gfPair != null && !hookTarget)
                 EnsureTargetAgent(_gfPair);
+            CombatAiOverrideComponent.FsmDriven[Agent.Index] = true;
 
             // ---------- legs: MARCH TO THE PAIR, nothing else ----------
             // Native model (research 11): walls/props hard-veto via the fit
@@ -349,7 +425,14 @@ namespace CombatAI
             _rigPlan = SparRigPlanner.Compute(pos, face2, _rigEnemies, reach, _brainClock,
                 ref _rigState, _rigRanked, out _rigRankedCount);
             _rigPrimary = CombatLive(_gfPair) ? _gfPair : null;
-            if (CombatAiState.GroupNativeTarget && CombatAiState.GfNativemove)
+            // FULL-BYPASS managed scope: simple movement only -- march at the
+            // matrix target through the else branch below (PairMarchGoal).
+            // The whole layered experiment stack (translator/rig2v1/assist/
+            // defmove) is skipped: user spec is "get close to the target,
+            // nothing else". Attack/defense come from ComputeDuelFlag on the
+            // same _gfPair; facing comes from the native-steer channel aimed
+            // at the target (no median look).
+            if (!managedOwnsTargets && CombatAiState.GroupNativeTarget && CombatAiState.GfNativemove)
             {
                 // 4x native-move: legs belong to the engine. While the layer
                 // steers our facing we replay native's last locomotion
@@ -690,8 +773,26 @@ namespace CombatAI
             Agent.MovementControlFlag fsm = CombatLive(_gfPair)
                 ? ComputeDuelFlag(dt)
                 : Agent.MovementControlFlag.None;
-            if (_dodgeTime > 0f)
+            // The duel dodge owns the body: flags-only, no locomotion input
+            // fighting the sidestep. The group input channel kept pushing
+            // toward the pair through the dodge, which ate the displacement
+            // (the duel never writes MovementInputVector - that is why its
+            // dodge is the correct one). DodgeOwnsBody now extends past
+            // _dodgeTime through the clip tail + a post-dodge settle beat, so
+            // the march can't rubber-band the agent back mid-clip.
+            if (_dodgeTime > 0f || DodgeOwnsBody)
+            {
+                _rigGoal = Vec2.Zero;
+                // Zero the persistent input channel so the pre-dodge beeline
+                // can't fight the clip root motion -- but NOT while the
+                // locomotion-step fallback is live: that dodge IS its input
+                // (TickDodgeStep writes _dodgeDir here every frame).
+                bool stepLive = _dodgeTime > 0f && !_dodgeIsAnim && !_dodgeBlockOnly;
+                if (!stepLive)
+                    Agent.MovementInputVector = Vec2.Zero;
                 return fsm;
+            }
+
             return fsm & ~Agent.MovementControlFlag.MoveMask;   // all locomotion is input-channel (_rigGoal)
         }
 
@@ -699,6 +800,187 @@ namespace CombatAI
         // (Assign returned null, e.g. mid-melee churn): the nearest live
         // enemy. The lineup counterpart is gone -- GroupTargeting owns the
         // distributed assignment now.
+        // ---- MasterStrike window: do not feed the counter ---------------------
+        // The MasterStrikes module turns a well-timed block into a counter. A
+        // player spamming three attacks inside 3 s is exactly that window, so the
+        // group fighter stops attacking and holds its guard for a moment.
+        private const float MsSpamWindow = 2f;
+        private const int MsSpamCount = 3;
+        private const float MsGuardSeconds = 1.5f;
+        private float _gfPlayerAtkSeen = -99f;
+        private float _gfMsGuardUntil = -99f;
+        private int _gfPlayerAtkCount;
+        private Agent.ActionStage _gfPlayerStagePrev;
+        private int _gfMsLogCount;
+        private const int MaxGfMsLogs = 40;
+
+        private void TrackPlayerSpam(Mission m)
+        {
+            Agent player = m != null ? m.MainAgent : null;
+            if (player == null || !CombatLive(player)) return;
+            Agent.ActionStage st = player.GetCurrentActionStage(1);
+            bool ready = st == Agent.ActionStage.AttackReady || st == Agent.ActionStage.AttackQuickReady;
+            bool started = ready && _gfPlayerStagePrev != st;
+            _gfPlayerStagePrev = st;
+            if (!started) return;
+            if (_brainClock - _gfPlayerAtkSeen > MsSpamWindow) _gfPlayerAtkCount = 0;
+            _gfPlayerAtkSeen = _brainClock;
+            if (++_gfPlayerAtkCount < MsSpamCount) return;
+            // Only a player who is actually on us counts as spam pressure; a player
+            // swinging at someone else must not freeze our attacks.
+            Vec2 toPlayer = player.Position.AsVec2 - Agent.Position.AsVec2;
+            if (toPlayer.Length > 3.5f) { _gfPlayerAtkCount = 0; return; }
+            Vec2 look = player.LookDirection.AsVec2;
+            if (look.LengthSquared > 0.0001f && toPlayer.LengthSquared > 0.0001f
+                && Vec2.DotProduct(look.Normalized(), (-toPlayer).Normalized()) < 0.3f) { _gfPlayerAtkCount = 0; return; }
+            _gfPlayerAtkCount = 0;
+            _gfMsGuardUntil = _brainClock + MsGuardSeconds;
+            if (_gfMsLogCount < MaxGfMsLogs)
+            {
+                _gfMsLogCount++;
+                CombatAiLog.Log($"[GFMS] Agent #{Agent.Index}: player spam detected, guard held for {MsGuardSeconds:F1}s");
+            }
+        }
+
+        // ---- FSM switch demand (managed Charge only) ---------------------------
+        // When the primary target is holding a block and a validated candidate
+        // stands right next to it, take a short excursion (a few seconds) to that
+        // candidate and come back. The targeting system owns the decision: this
+        // only asks through RequestSwitch, which refuses pending writes and swings.
+        private const int MaxGfSwDiagLogs = 60;
+        private int _gfSwDiagCount;
+        private float _gfPairDiagAt = -99f;
+        private int _gfPairDiagCount;
+        private float _gfSwDiagAt = -99f;
+
+        // First reason the switch demand cannot fire this tick, or null when it
+        // could (and the request path itself decides).
+        private string SwitchStallReason(Mission m)
+        {
+            Agent.ActionStage theirs = _gfPair.GetCurrentActionStage(1);
+            if (theirs != Agent.ActionStage.Defend && theirs != Agent.ActionStage.DefendParry)
+                return "primary-not-blocking";
+            Agent.ActionStage own = Agent.GetCurrentActionStage(1);
+            if (own == Agent.ActionStage.AttackReady || own == Agent.ActionStage.AttackQuickReady
+                || own == Agent.ActionStage.AttackRelease)
+                return "own-swing";
+            List<int> candidates = ManagedChargeTargeting.CandidatesFor(Agent.Index, 3);
+            if (candidates.Count == 0) return "no-candidates";
+            Vec2 primaryPos = _gfPair.Position.AsVec2;
+            foreach (int id in candidates)
+            {
+                Agent candidate = null;
+                foreach (Agent a in m.Agents)
+                    if (a != null && a.Index == id) { candidate = a; break; }
+                if (candidate == null || !candidate.IsActive() || candidate.Health <= 0f) continue;
+                float toPrimary = (candidate.Position.AsVec2 - primaryPos).Length;
+                float toMe = (candidate.Position.AsVec2 - Agent.Position.AsVec2).Length;
+                if (toPrimary > SwitchCandidateMeters) return $"candidate-too-far-from-primary({toPrimary:F1})";
+                if (toMe > 6f) return $"candidate-too-far-from-me({toMe:F1})";
+                int claims = 0;
+                foreach (Agent mate in m.Agents)
+                {
+                    if (mate == null || mate == Agent || !CombatLive(mate) || mate.Team != Agent.Team) continue;
+                    Agent mateTarget = null;
+                    try { mateTarget = mate.GetTargetAgent(); } catch (Exception) { }
+                    if (ReferenceEquals(mateTarget, candidate)) claims++;
+                }
+                if (claims == 0) return "candidate-not-a-teammates-target";
+                return null;   // this one would fire
+            }
+            return "no-valid-candidate";
+        }
+
+        private const int MaxGfDefLogs = 60;
+        private int _gfDefLogCount;
+        // User directive (ai138): the FSM never demands target switches. The
+        // planner owns targets; a future coordinated quick-2v1 must live in the
+        // planner and never fire when the player is one of the fighters.
+        private static readonly bool SwitchDemandEnabled = false;
+        private const float SwitchDemandCooldown = 4f;
+        private const float SwitchCandidateMeters = 4f;
+        private const float SwitchExcursionSeconds = 2.5f;
+        private float _gfDemandSwitchAt = -99f;
+
+        private void MaybeDemandSwitch(Mission m, bool managed)
+        {
+            // DISABLED (user directive, ai138): the excursion demand bypassed every
+            // planner stability rule (it force-sets JointPick), deliberately created
+            // 2v1 piles in a fight whose correct shape is stable unique pairs, and
+            // the anti-pile peel then yanked the teammate -- the mirror demand fired
+            // back and the assignments rotated forever (77 demand events in one
+            // arena round; the 36-second stretch with ZERO demands was perfectly
+            // stable). A coordinated quick-2v1 is a 4-AI manoeuvre anyway: when one
+            // of the fighters is the player (3 AI in the 2v2) there is nobody to
+            // coordinate with, so it must never fire there either. Re-enable only
+            // as a planner-level rule with fixed-point analysis, and never when the
+            // player is one of the fighters involved.
+            if (!SwitchDemandEnabled) return;
+            if (!managed || m == null || _gfPair == null || !CombatLive(_gfPair)) return;
+            float now = _brainClock;
+            if (now - _gfDemandSwitchAt < SwitchDemandCooldown) return;
+            // Why the demand is not firing must be visible, or a silent gate looks
+            // like a dead feature. One bounded line per stall reason.
+            if (now >= _gfSwDiagAt)
+            {
+                _gfSwDiagAt = now + 3f;
+                string stall = SwitchStallReason(m);
+                if (stall != null && _gfSwDiagCount < MaxGfSwDiagLogs)
+                {
+                    _gfSwDiagCount++;
+                    CombatAiLog.Log($"[GFSW] Agent #{Agent.Index}: no demand ({stall})");
+                }
+            }
+
+            // Our own swing must not be interrupted, and the target has to be
+            // actually holding a block for the switch to be worth anything.
+            Agent.ActionStage own = Agent.GetCurrentActionStage(1);
+            if (own == Agent.ActionStage.AttackReady || own == Agent.ActionStage.AttackQuickReady
+                || own == Agent.ActionStage.AttackRelease) return;
+            Agent.ActionStage theirs = _gfPair.GetCurrentActionStage(1);
+            bool blocking = theirs == Agent.ActionStage.Defend || theirs == Agent.ActionStage.DefendParry;
+            if (!blocking) return;
+            // The enemy-targeting-me rule governs the PRIMARY pick (the planner).
+            // An explicit FSM switch demand is allowed to leave even an attacker:
+            // that is the whole point of a demanded excursion, and it returns.
+
+
+            List<int> candidates = ManagedChargeTargeting.CandidatesFor(Agent.Index, 3);
+            if (candidates.Count == 0) return;
+            Vec2 primaryPos = _gfPair.Position.AsVec2;
+            foreach (int id in candidates)
+            {
+                Agent candidate = null;
+                foreach (Agent a in m.Agents)
+                    if (a != null && a.Index == id) { candidate = a; break; }
+                if (candidate == null || !candidate.IsActive() || candidate.Health <= 0f) continue;
+                float toPrimary = (candidate.Position.AsVec2 - primaryPos).Length;
+                float toMe = (candidate.Position.AsVec2 - Agent.Position.AsVec2).Length;
+                if (toPrimary > SwitchCandidateMeters || toMe > 6f) continue;
+                // The point of the demand is a QUICK 2v1: join a teammate's fight
+                // for a moment, land a hit, come back. So the candidate must be an
+                // enemy a teammate is already on - a free enemy is not a 2v1.
+                int claims = 0;
+                foreach (Agent mate in m.Agents)
+                {
+                    if (mate == null || mate == Agent || !CombatLive(mate) || mate.Team != Agent.Team) continue;
+                    Agent mateTarget = null;
+                    try { mateTarget = mate.GetTargetAgent(); } catch (Exception) { }
+                    if (ReferenceEquals(mateTarget, candidate)) claims++;
+                }
+                if (claims == 0) continue;
+                if (!ManagedChargeTargeting.RequestSwitchFor(Agent.Index, id, SwitchExcursionSeconds)) continue;
+                _gfDemandSwitchAt = now;
+                if (_cavEscLogCount < MaxCavEscLogs)
+                {
+                    _cavEscLogCount++;
+                    CombatAiLog.Log($"[GFSW] Agent #{Agent.Index}: primary #{_gfPair.Index} blocking -> #{id} " +
+                        $"for {SwitchExcursionSeconds:F1}s (toPrimary={toPrimary:F1} toMe={toMe:F1})");
+                }
+                return;
+            }
+        }
+
         private Agent ResolveGroupPair(Mission m)
         {
             Agent best = null;
@@ -718,8 +1000,14 @@ namespace CombatAI
         private int _thTestLines;
         private bool DriveTargetHookTest()
         {
-            bool managed = ManagedChargeTargeting.ArenaActive(Agent.Mission);
-            if ((!managed && !CombatAiState.TargetHookTest) || !CombatAiState.GroupFightMode || !CombatAiState.GroupFree
+            bool managed = ManagedChargeTargeting.ManagedScope(Agent.Mission);
+            // Managed scope: the drive NEVER owns the agent. ai27 proved the
+            // fighters (IsAIControlled=true, unlike the audience) passed this
+            // gate, hit "return true" below, and DrivePerFrameCore returned
+            // before ComputeDesiredFlag - the FSM body never ran for them.
+            // Returning false here sends every managed agent down the flag
+            // path, where ComputeGroupPairFlag runs the duel FSM.
+            if (managed || !CombatAiState.TargetHookTest || !CombatAiState.GroupFightMode || !CombatAiState.GroupFree
                 || GroupLineup.Phase != GroupLineup.Ph.Fight || !Agent.IsAIControlled || !Agent.IsHuman
                 || Agent.HasMount || !IsEligibleForTestModes())
             {
@@ -1194,12 +1482,27 @@ namespace CombatAI
         // first, then nearest; a small stickiness stops flip-flopping.
         private Agent PickAttackTarget()
         {
+            // A 2v1 defender must not open a swing while a second attacker is
+            // already winding up at it: that swing eats the blow. Block instead.
+            // Never open a swing into a MasterStrike/clinch window, and hold off
+            // entirely while the player is spamming -- that is the window the
+            // MasterStrikes module turns our block into a counter.
+            if (_brainClock < _gfMsGuardUntil) return null;
+            if (_gfDefenderActive && ThreatWindingUpAtMe())
+            {
+                if (_gfDefLogCount < MaxGfDefLogs)
+                {
+                    _gfDefLogCount++;
+                    CombatAiLog.Log($"[GFDEF] Agent #{Agent.Index}: 2v1 defender holds the swing (attacker winding up)");
+                }
+                return null;
+            }
             Vec2 fw = Agent.GetMovementDirection();
             float reach = MeleeReach();
             Agent best = null; float bs = float.NegativeInfinity;
             foreach (Agent t in _gfThreats)
             {
-                if (!CombatLive(t)) continue;
+                if (!CombatLive(t) || IsInMasterStrikeOrClinch(t)) continue;
                 Vec2 to = t.Position.AsVec2 - Agent.Position.AsVec2;
                 float d = to.Length;
                 if (d > reach) continue;
@@ -1222,6 +1525,21 @@ namespace CombatAI
                 if (s > bs) { bs = s; best = t; }
             }
             return best;
+        }
+
+        // Is any attacker on me already in an attack stage inside striking range?
+        private bool ThreatWindingUpAtMe()
+        {
+            float range = MeleeReach() * 1.6f;
+            foreach (Agent a in _gfAtk)
+            {
+                if (!CombatLive(a) || a == Agent) continue;
+                if ((a.Position.AsVec2 - Agent.Position.AsVec2).Length > range) continue;
+                Agent.ActionStage st = a.GetCurrentActionStage(1);
+                if (st == Agent.ActionStage.AttackReady || st == Agent.ActionStage.AttackQuickReady
+                    || st == Agent.ActionStage.AttackRelease) return true;
+            }
+            return false;
         }
 
         // No other human (friend OR foe) on the straight line to the target.

@@ -166,6 +166,8 @@ namespace CombatAI
         private Vec2 _nativeWorldMove;                 // native locomotion intent, WORLD frame
         private float _nativeWorldMoveAt = -99f;
         private readonly List<Agent> _gfAtk = new List<Agent>(4);   // scan enemies targeting me, dist-sorted
+        private readonly List<int> _gfMatrixAtkIdx = new List<int>(8);     // managed-scope reverse matrix lookup buffer
+        private readonly HashSet<int> _gfMatrixAtkSet = new HashSet<int>();
         private int _gfsmLogCount;
         private float _gfsmLastAt = -99f;
         // The ACTIVE combat target for the steered pair path (_gfPair).
@@ -326,6 +328,7 @@ namespace CombatAI
 
         internal static void GfStaticReset()
         {
+            CombatAiOverrideComponent.FsmDriven.Clear();
             GfAssign.Clear();
             GfBusyUntil.Clear();
             GfSurprise.Clear();
@@ -339,19 +342,54 @@ namespace CombatAI
             if (m == null)
                 return;
             float now = m.CurrentTime;
+            // FULL-BYPASS: in managed scope the matrix is the only truth for
+            // who-targets-whom -- in-scope agents never write the native slot,
+            // so GetTargetAgent() would feed the defender layer native's own
+            // noise picks instead of the assignments the agents actually fight
+            // by. Out-of-scope agents (rare) keep the native read.
+            bool managedScope = ManagedChargeTargeting.ManagedScope(m);
             foreach (Agent a in m.Agents)
             {
                 if (a == null || !a.IsActive() || !a.IsHuman)
                     continue;
                 Agent t = null;
-                try { t = a.GetTargetAgent(); }
-                catch { }
+                if (managedScope && ManagedChargeTargeting.AgentInManagedScope(a, m))
+                    ManagedChargeTargeting.TryGetMatrixTarget(a, out t);
+                else
+                {
+                    try { t = a.GetTargetAgent(); }
+                    catch { }
+                }
                 if (t == null)
                     continue;
                 GfTargetCounts[t.Index] = GfTargetCounts.TryGetValue(t.Index, out int c) ? c + 1 : 1;
                 if (a.IsEnemyOf(t)
                     && (t.Position.AsVec2 - a.Position.AsVec2).Length <= 6f)
                     GfEnemyOn[t.Index] = GfEnemyOn.TryGetValue(t.Index, out int e) ? e + 1 : 1;
+            }
+            // The player's target bank is not exposed: a player inside 6 m who is
+            // LOOKING at an enemy counts as locking onto them, so a player+ally
+            // 2v1 arms the defender layer (free camera + free attack) like any
+            // other double team.
+            Agent main = m.MainAgent;
+            if (main != null && main.IsActive() && main.IsHuman && main.Team != null)
+            {
+                Vec2 pLook = main.LookDirection.AsVec2;
+                if (pLook.LengthSquared > 0.0001f)
+                {
+                    pLook = pLook.Normalized();
+                    foreach (Agent a in m.Agents)
+                    {
+                        if (a == null || !a.IsActive() || !a.IsHuman || a.Team == null
+                            || !main.IsEnemyOf(a)) continue;
+                        Vec2 to = a.Position.AsVec2 - main.Position.AsVec2;
+                        float d = to.Length;
+                        if (d > 6f || d < 0.001f) continue;
+                        if (Vec2.DotProduct(pLook, to / d) < 0.5f) continue;
+                        GfEnemyOn[a.Index] = GfEnemyOn.TryGetValue(a.Index, out int e2) ? e2 + 1 : 1;
+                        GfTargetCounts[a.Index] = GfTargetCounts.TryGetValue(a.Index, out int c2) ? c2 + 1 : 1;
+                    }
+                }
             }
         }
 
@@ -633,10 +671,34 @@ namespace CombatAI
             // (dist-sorted already). The defender pick + defender camera
             // read this set; activation keys off GfEnemyOn (6m map count).
             _gfAtk.Clear();
+            // FULL-BYPASS: in managed scope "enemy targeting me" comes from the
+            // matrix reverse lookup -- the native slots of in-scope AI agents
+            // hold native's own noise picks, not the assignments they fight by.
+            // The player is never in the matrix: human attackers keep the
+            // native-slot test exactly as before.
+            bool managedScopeAtk = ManagedChargeTargeting.ManagedScope(m);
+            if (managedScopeAtk)
+            {
+                _gfMatrixAtkIdx.Clear();
+                _gfMatrixAtkSet.Clear();
+                ManagedChargeTargeting.MatrixAttackersOn(Agent.Index, _gfMatrixAtkIdx, 8);
+                for (int mi = 0; mi < _gfMatrixAtkIdx.Count; mi++)
+                    _gfMatrixAtkSet.Add(_gfMatrixAtkIdx[mi]);
+            }
             for (int i = 0; i < _gfLookScan.Count && _gfAtk.Count < 4; i++)
             {
                 Agent e = _gfLookScan[i].e;
-                if (CombatLive(e) && e.GetTargetAgent() == Agent)
+                if (!CombatLive(e)) continue;
+                bool onMe;
+                if (managedScopeAtk && e.IsAIControlled)
+                    onMe = _gfMatrixAtkSet.Contains(e.Index);
+                else
+                {
+                    Agent nt = null;
+                    try { nt = e.GetTargetAgent(); } catch { }
+                    onMe = nt == Agent;
+                }
+                if (onMe)
                     _gfAtk.Add(e);
             }
             // 4aa newcomer watch: first tick each scan enemy sat inside
@@ -678,7 +740,11 @@ namespace CombatAI
             // baseline hook ticks never wrote _gfPair -> pair null/stale ->
             // ComputeDuelFlag skipped -> agents stood in reach of their
             // target without ever attacking.)
-            if (hookMode)
+            // The defender layer (free camera + free attack for a 2v1 defender)
+            // must run whenever the managed scope owns the fight, not only when the
+            // native target hook is armed. Target-slot ownership stays on hookMode.
+            bool defenderLayer = hookMode || ManagedChargeTargeting.ManagedScope(Agent.Mission);
+            if (defenderLayer)
             {
                 if (_gfQuickOn)   // can't start in hook mode; unwind a mode-toggle leftover
                 {

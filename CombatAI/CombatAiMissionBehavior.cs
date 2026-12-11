@@ -31,6 +31,9 @@ namespace CombatAI
         // combatai.godmode -- every mission tick, heals the player and every
         // tracked agent back to full so test sessions aren't cut short by deaths.
         public static bool GodMode = false;
+        // Arena: keep the player on a real team instead of neutralising it, so
+        // masterstrike / dodge / 2v1 defender behaviour can be tested against the AI.
+        public static bool ArenaPlayerKeepsTeam = true;   // player joins a team by default
 
         // combatai.duel -- the real v1 combat brain: attack variety (quick/normal/
         // held/feint), punish early player blocks, chance-based reactive defense.
@@ -142,7 +145,7 @@ namespace CombatAI
         public static bool GfQuick = true;      // clean-1v1 one-swing side switches (layer excursion)
         public static bool GfNativemove = true; // group legs belong to native (off = a069e7f march)
         public static bool GfUpdown = true;     // crowded -> up/down only; free look through side swings
-        public static bool GfNofeint = true;    // no feints in the gtnative group fight
+        public static bool GfNofeint = false;   // group feints allowed, capped at MaxGroupFeints (2) per swing
         public static bool GfGap = true;        // post-swing think gap + in-reach/in-front attack starts
         public static bool GfOnMe = true;        // prefer attackers-on-me; penalise greedy 2v1 joins
         public static bool GfSpice = true;       // aggressive group tuning profile (armed at fight start)
@@ -150,7 +153,8 @@ namespace CombatAI
         public static bool GfSwap = true;        // coordinated target swaps + cover handoffs
         public static bool GfTargetHook = true;  // native target formula hook (NativeTargetScoring): native picks, FSM demand via score factor
         public static volatile bool TargetHookTest = false; // TEST: whole team A demands one victim in team B and vice versa -- proves native-side target control (additive, nothing removed)
-        internal static volatile bool ManagedChargeTargets;
+        internal static volatile bool ManagedChargeTargets = true;   // default on: no console command needed
+        internal static volatile bool FixedTargetManaged = false;
         public static bool GfRig2v1 = true;      // rigged 2v1 control (defender keeps attackers in view)
         public static bool GfAssist = true;      // closing assist when native stalls outside our reach
         public static bool GfStrike = true;      // native strike bytes (aiComp+0xdc/+0xdd) loosen the attack-start range gate
@@ -491,6 +495,8 @@ namespace CombatAI
         public static void DisableAllModes()
         {
             ManagedChargeTargets = false;
+            FixedTargetManaged = false;
+            ManagedChargeTargeting.ClearFixedPairs();
             DisableTargetHookTest();
             DuelMode = false;
             DefenseOnly = false;
@@ -656,7 +662,10 @@ namespace CombatAI
             // managed copy of native compute_basic_score running in PARALLEL,
             // log-only, native targeting untouched (combatai.cbtarget off
             // sticks via CbTargetUserDisabled).
-            if (!CombatAiState.CbTargetUserDisabled
+            // Managed Charge owns a custom battle: do not arm the log-only CBTGT
+            // replica, because CbTargetMode is exactly what excludes the mission
+            // from the managed field scope.
+            if (!CombatAiState.CbTargetUserDisabled && !CombatAiState.ManagedChargeTargets
                 && Mission.GetMissionBehavior<CustomBattleAgentLogic>() != null)
             {
                 CombatAiState.CbTargetMode = true;
@@ -699,6 +708,7 @@ namespace CombatAI
             // Released-agent re-lock watchdog (research 14): two field-read
             // early-out unless nativehook is armed AND something was released.
             NativeTargetGuard.Poll();
+            if (CavNativeRide.Enabled) CavNativeRide.Tick(Mission);
 
             // MasterStrikes compat retry window: the first call can come back
             // empty-handed while MCM's GlobalSettings.Instance is still null
@@ -741,9 +751,11 @@ namespace CombatAI
             {
                 EngagementMap.Tick(dt, Mission);
                 GroupFormationAdvance.Tick(dt, Mission);
-                if (CombatAiState.GroupNativeTarget && !ManagedChargeTargeting.ArenaActive(Mission))
+                if (CombatAiState.GroupNativeTarget)
                 {
-                    CombatAiOverrideComponent.GfBuildTargetCounts(Mission);   // once per frame: allies-on-target + enemies-on-me maps (4x)
+                    // once per frame: allies-on-target + enemies-on-me maps (4x) --
+                    // also under managed Charge: the FSM's defender layer reads them
+                    CombatAiOverrideComponent.GfBuildTargetCounts(Mission);
                     CombatAiOverrideComponent.GfSumTick(Mission);             // [GFSM-SUM] 10s aggregate (4w)
                 }
                 TickGroupDiagnostics(dt);
@@ -922,6 +934,7 @@ namespace CombatAI
             ReleaseSwingLock();
             NativeTargetGuard.ClearWatch();   // released-agent watchdog dies with the mission
             NativeSteerOverride.ClearRegistry();   // steer channel keys die with the mission
+            CavNativeRide.Reset();
             NativeTargetScoring.ClearDemandAll();  // FSM demands die with the mission
             NativeTargetTrace.ResetJoin();
             _managedChargeTargets.Reset();
@@ -1018,7 +1031,7 @@ namespace CombatAI
             var counts = new Dictionary<Team, int>(8);
             foreach (Agent a in Mission.Agents)
             {
-                if (a == null || !a.IsActive() || a.Health <= 0f || !a.IsHuman || !a.IsAIControlled)
+                if (a == null || !a.IsActive() || a.Health <= 0f || !a.IsHuman || a.IsMainAgent)
                     continue;
                 Team t = a.Team;
                 if (t == null)
@@ -1121,11 +1134,20 @@ namespace CombatAI
                     break;
                 case CombatAiArenaKind.GroupFight5v5:
                     CombatAiState.GroupFightMode = true; // EngagementMap self-pairs the two hostile AI teams
+                    GroupLineup.SkipToFight();   // FSM starts at Fight; no 60 s lineup walk
                     if (CombatAiState.GfSpice) CombatAiTune.EnterGroupProfile();   // 4z aggressive group tuning
                     GroupTargeting.Reset();   // fresh anchor assignment for this fight
                     CombatAiOverrideComponent.GfStaticReset();
                     if (!_group5v5PlayerNeutral)
-                        _group5v5PlayerNeutral = NeutralizePlayerTeamForGroupFight();
+                    {
+                        // AO did NOT place the player on a side: with the reduced
+                        // opponent count it still spawns the player as a third party
+                        // and makes both AI sides hostile to him. Join him to the
+                        // weaker side directly (SetTeam), so he fights ON a team.
+                        _group5v5PlayerNeutral = CombatAiState.ArenaPlayerKeepsTeam
+                            ? JoinPlayerToArenaTeam()
+                            : NeutralizePlayerTeamForGroupFight();
+                    }
                     // Session 67: REAL formation orders for the line advance
                     // (ArenaRoster was just populated above). Any failure
                     // inside Arm flips CombatAiState.FormationMarch off and
@@ -1152,6 +1174,42 @@ namespace CombatAI
         // a.IsEnemyOf(victim) victim-pool filter and PlayerThreatens naturally
         // exclude the player -- the two AI sides only see each other.
         private bool _group5v5PlayerNeutral;
+        // Default: the player fights on one of the two AI sides instead of being
+        // neutral. He joins the side with fewer live fighters (so the numbers stay
+        // as close as the arena allows) and the other side is made hostile to it.
+        private bool JoinPlayerToArenaTeam()
+        {
+            Team playerTeam = Mission != null ? Mission.PlayerTeam : null;
+            Agent player = Mission != null ? Mission.MainAgent : null;
+            if (playerTeam == null || player == null) return false;
+            // Count from the DETECTED roster: Team.ActiveAgents is still empty at
+            // arm time, which is why the first join picked a side with 0 fighters.
+            Team best = null;
+            int bestCount = int.MaxValue;
+            var counts = new System.Collections.Generic.Dictionary<Team, int>();
+            foreach (int idx in _arenaPartBuf)
+            {
+                Agent a = null;
+                foreach (Agent x in Mission.Agents)
+                    if (x != null && x.Index == idx) { a = x; break; }
+                if (a == null || a == player || a.Team == null) continue;
+                counts[a.Team] = counts.TryGetValue(a.Team, out int c) ? c + 1 : 1;
+            }
+            foreach (KeyValuePair<Team, int> kv in counts)
+                if (kv.Value < bestCount) { bestCount = kv.Value; best = kv.Key; }
+            if (best == null) return false;
+            try { player.SetTeam(best, false); } catch (Exception) { }
+            foreach (Team t in Mission.Teams)
+            {
+                if (t == null || t == best || t == playerTeam) continue;
+                best.SetIsEnemyOf(t, true);
+                t.SetIsEnemyOf(best, true);
+            }
+            CombatAiLog.Log($"[ARENA] player #{player.Index} joined team {best.TeamIndex} (had {bestCount} fighters); " +
+                "other side made hostile.");
+            return true;
+        }
+
         private bool NeutralizePlayerTeamForGroupFight()
         {
             Team playerTeam = Mission != null ? Mission.PlayerTeam : null;
@@ -1248,6 +1306,10 @@ namespace CombatAI
         // resolved.
         public override void OnAgentHit(Agent affectedAgent, Agent affectorAgent, in MissionWeapon affectorWeapon, in Blow blow, in AttackCollisionData attackCollisionData)
         {
+            if (CombatAiState.ManagedChargeTargets && !attackCollisionData.IsMissile
+                && attackCollisionData.CollisionResult == CombatCollisionResult.StrikeAgent)
+                _managedChargeTargets.RecordMeleeHit(Mission, affectedAgent, affectorAgent);
+
             // Targeting replica revenge channel (x6 last-hitter term): feed it
             // from every blow while armed (native writes Agent_ai+0x2398 on
             // blow processing; this is the managed-visible equivalent).
@@ -1261,9 +1323,9 @@ namespace CombatAI
                 PlayerCombatModel.OnPlayerBlowLanded(attackCollisionData.CollisionResult);
             if (affectorAgent != null && affectedAgent != null)
             {
-                if (affectorAgent.IsMainAgent && affectedAgent.IsAIControlled)
+                if (affectorAgent.IsMainAgent && affectedAgent != null && !affectedAgent.IsMainAgent)
                     EngagementMap.OnPlayerAgentHit(affectedAgent.Index);
-                else if (affectedAgent.IsMainAgent && affectorAgent.IsAIControlled)
+                else if (affectedAgent.IsMainAgent && affectorAgent != null && !affectorAgent.IsMainAgent)
                     EngagementMap.OnPlayerAgentHit(affectorAgent.Index);
             }
 
@@ -1300,8 +1362,13 @@ namespace CombatAI
 
             // Spam counter: the PLAYER's blow landed on one of OUR driven agents --
             // a Blocked/Parried result may trigger the armed master strike / clinch.
+            // (This path must NOT exclude the managed arena: the gate added in
+            // 8f5f1fa silently disabled every master strike there -- the run
+            // stamping never ran either, which is why managed-mode spam runs
+            // always read "previous swing not blocked". Duel mode never had
+            // the gate, which is why master strikes only ever worked there.)
             if (affectorAgent != null && affectorAgent.IsMainAgent
-                && affectedAgent != null && !ManagedChargeTargeting.ArenaActive(Mission)
+                && affectedAgent != null
                 && _components.TryGetValue(affectedAgent.Index, out CombatAiOverrideComponent counterComp))
             {
                 counterComp.NoteSpamSwingResult(attackCollisionData.CollisionResult);   // stamp the run first
@@ -1427,7 +1494,7 @@ namespace CombatAI
         {
             if (agent == null || !agent.IsActive()) return;
             if (!agent.IsHuman) return;
-            if (!agent.IsAIControlled) return;
+            if (agent.IsMainAgent) return;   // IsAIControlled is false for AI troops in these missions
             if (_components.ContainsKey(agent.Index)) return;
             if (agent.Components.Any(c => c is CombatAiOverrideComponent)) return;
 

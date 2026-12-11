@@ -813,7 +813,7 @@ namespace CombatAI
         public static string Status(List<string> args)
         {
             return $"CombatAI override_enabled={CombatAiState.OverrideEnabled} attackloop={CombatAiState.ContinuousAttackMode} " +
-                   $"perfectblock={CombatAiState.PerfectBlockMode} defense={CombatAiState.DefenseOnly} duel={CombatAiState.DuelMode} group={CombatAiState.GroupFightMode} godmode={CombatAiState.GodMode} dodge={CombatAiState.DodgeEnabled} evade={CombatAiState.EvadeMode} angledodge={CombatAiState.AngleDodgeMode} " +
+                   $"perfectblock={CombatAiState.PerfectBlockMode} defense={CombatAiState.DefenseOnly} duel={CombatAiState.DuelMode} group={CombatAiState.GroupFightMode} chargetarget={CombatAiState.ManagedChargeTargets} fixedtargetmanaged={CombatAiState.FixedTargetManaged} godmode={CombatAiState.GodMode} dodge={CombatAiState.DodgeEnabled} evade={CombatAiState.EvadeMode} angledodge={CombatAiState.AngleDodgeMode} " +
                    $"posture={PlayerPosture.Value:F0}/{PlayerPosture.Max:F0} " +
                    $"gaitfix={CombatAiState.GaitFix} locowin={CombatAiState.NativeLocoWindows} speedlog={CombatAiState.SpeedLogMode} " +
                    $"sparbrain={CombatAiState.SparBrain} sparrig={CombatAiState.SparRig} sparinit={CombatAiState.SparDuelInitiative} script={CombatAiTune.ScriptOn} favor={FightScript.Favor:F2} " +
@@ -844,6 +844,7 @@ namespace CombatAI
                 string path = CombatAiLog.LogFilePath;
                 CombatAiLog.Clear();
                 CombatAiOverrideComponent.ResetDiagnosticLogCounters();
+                ManagedChargeTargeting.McLog.Reset();
                 CombatAiLog.Log("[CONSOLE] combatai.clearlog -> log cleared, diagnostic counters reset.");
                 return $"Cleared: {path} (detailed/heartbeat log caps reset too).";
             }
@@ -900,6 +901,94 @@ namespace CombatAI
             return r;
         }
 
+        // combatai.playerteam [on|off] -- arena: keep the player on a team instead
+        // of neutralising it, so MS/dodge/2v1-defender can be tested against the AI.
+        [CommandLineFunctionality.CommandLineArgumentFunction("playerteam", "combatai")]
+        public static string PlayerTeamCmd(List<string> args)
+        {
+            string a = args.Count > 0 ? args[0].Trim().ToLowerInvariant() : "";
+            if (a == "on" || a == "off")
+                CombatAiState.ArenaPlayerKeepsTeam = a == "on";
+            string r = $"playerteam is {(CombatAiState.ArenaPlayerKeepsTeam ? "ON (player keeps a team)" : "OFF (player neutralised)")}. " +
+                "Usage: combatai.playerteam [on|off]. Takes effect on the next arena round.";
+            CombatAiLog.Log("[CONSOLE] combatai.playerteam " + string.Join(" ", args.ToArray()) + " -> " + r);
+            return r;
+        }
+
+        // combatai.switchtest <agent> <target> <seconds> -- exercise the bounded
+        // switch-away-and-return used by the FSM switch demand.
+        [CommandLineFunctionality.CommandLineArgumentFunction("switchtest", "combatai")]
+        public static string SwitchTestCmd(List<string> args)
+        {
+            string r;
+            if (args.Count < 3 || !int.TryParse(args[0], out int agent) || !int.TryParse(args[1], out int target)
+                || !float.TryParse(args[2], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out float seconds))
+            {
+                r = "usage: combatai.switchtest <agentIndex> <targetIndex> <seconds>";
+            }
+            else
+            {
+                bool ok = ManagedChargeTargeting.RequestSwitchFor(agent, target, seconds);
+                List<int> options = ManagedChargeTargeting.CandidatesFor(agent, 3);
+                r = ok
+                    ? $"switchtest: #{agent} -> #{target} for {seconds:F1}s (candidates now: {string.Join(",", options)})."
+                    : $"switchtest: rejected (agent out of scope or #{target} is not a validated candidate; candidates: {string.Join(",", options)}).";
+            }
+            CombatAiLog.Log("[CONSOLE] combatai.switchtest " + string.Join(" ", args.ToArray()) + " -> " + r);
+            return r;
+        }
+
+        // combatai.cavnative [on|off] -- experiment: let NATIVE ride the horse.
+        // We hand the engine's steering funnel a direction toward our point and
+        // native handles speed, gait, momentum and turning. Additive: the managed
+        // cav brain is untouched and this is OFF by default.
+        [CommandLineFunctionality.CommandLineArgumentFunction("cavnative", "combatai")]
+        public static string CavNativeCmd(List<string> args)
+        {
+            string a = args.Count > 0 ? args[0].Trim().ToLowerInvariant() : "";
+            string r;
+            if (a == "on")
+            {
+                CavNativeRide.Enabled = true;
+                r = "cavnative: ON -- native steering gets our point; native handles speed/momentum.";
+            }
+            else if (a == "off")
+            {
+                CavNativeRide.Reset();
+                r = "cavnative: OFF.";
+            }
+            else
+                r = CavNativeRide.Status() + " Usage: combatai.cavnative [on|off]";
+            CombatAiLog.Log("[CONSOLE] combatai.cavnative " + string.Join(" ", args.ToArray()) + " -> " + r);
+            return r;
+        }
+
+        // combatai.mchargelog [off|decisions|full|snap] -- managed Charge diagnostics.
+        // decisions = [MCPASS]/[MCWHY]/[MCPUB]; full (default) adds per-agent [MCAG]
+        // context rows and [MCSNAP] replay data for the first passes and anomalies;
+        // snap writes [MCSNAP] on every pass. 25000 lines per fight, then it stops.
+        [CommandLineFunctionality.CommandLineArgumentFunction("mchargelog", "combatai")]
+        public static string MChargeLogCmd(List<string> args)
+        {
+            string a = args.Count > 0 ? args[0].Trim().ToLowerInvariant() : "";
+            int mode = a == "off" ? 0 : a == "decisions" ? 1 : a == "full" ? 2 : a == "snap" ? 3 : -1;
+            string r;
+            if (mode >= 0)
+            {
+                ManagedChargeTargeting.McLog.Mode = mode;
+                ManagedChargeTargeting.McLog.Reset();
+                r = $"mchargelog: {a.ToUpperInvariant()} (line budget reset).";
+            }
+            else
+            {
+                string[] names = { "OFF", "DECISIONS", "FULL", "SNAP" };
+                r = $"mchargelog is {names[ManagedChargeTargeting.McLog.Mode]}. Usage: combatai.mchargelog [off|decisions|full|snap]";
+            }
+            CombatAiLog.Log("[CONSOLE] combatai.mchargelog " + string.Join(" ", args.ToArray()) + " -> " + r);
+            return r;
+        }
+
         // combatai.chargetarget [on|off] -- managed native-inspired Charge
         // targeting replica. FSM target logic stays off; movement/attacks remain native.
         [CommandLineFunctionality.CommandLineArgumentFunction("chargetarget", "combatai")]
@@ -912,11 +1001,14 @@ namespace CombatAI
                 CombatAiState.DisableTargetHookTest();
                 CombatAiState.OverrideEnabled = true;
                 CombatAiState.ManagedChargeTargets = true;
-                r = "chargetarget: ON -- managed targeting; group FSM off; native movement/attacks.";
+                r = "chargetarget: ON -- managed targeting (target demand suppressed); group FSM drive=on (combat actions); native movement/attacks.";
             }
             else if (a == "off")
             {
                 CombatAiState.ManagedChargeTargets = false;
+                CombatAiState.FixedTargetManaged = false;
+                ManagedChargeTargeting.ClearFixedPairs();
+                NativeTargetScoring.ClearDemandAll();   // no FSM demand may survive the mode
                 r = "chargetarget: OFF -- managed targeting disabled; automatic target selection restores next tick.";
             }
             else if (a == "" || a == "status")
@@ -926,6 +1018,35 @@ namespace CombatAI
             else
                 r = "chargetarget: rejected. Usage: combatai.chargetarget [on|off]";
             CombatAiLog.Log("[CONSOLE] combatai.chargetarget " + string.Join(" ", args.ToArray()) + " -> " + r);
+            return r;
+        }
+
+        [CommandLineFunctionality.CommandLineArgumentFunction("fixedtargetmanaged", "combatai")]
+        public static string FixedTargetManagedCmd(List<string> args)
+        {
+            string a = args.Count > 0 ? args[0].Trim().ToLowerInvariant() : "";
+            string r;
+            if (a == "on")
+            {
+                CombatAiState.DisableTargetHookTest();
+                CombatAiState.OverrideEnabled = true;
+                CombatAiState.ManagedChargeTargets = true;
+                CombatAiState.FixedTargetManaged = true;
+                r = "fixedtargetmanaged: ON -- fixed sticky 1v1 pairs, player included once; the normal managed planner is paused.";
+            }
+            else if (a == "off")
+            {
+                CombatAiState.FixedTargetManaged = false;
+                ManagedChargeTargeting.ClearFixedPairs();
+                r = "fixedtargetmanaged: OFF -- fixed pairs dropped; the normal managed Charge planner resumes.";
+            }
+            else if (a == "" || a == "status")
+            {
+                r = $"fixedtargetmanaged is {(CombatAiState.FixedTargetManaged ? "ON" : "OFF")} (chargetarget {(CombatAiState.ManagedChargeTargets ? "ON" : "OFF")}). Usage: combatai.fixedtargetmanaged [on|off]";
+            }
+            else
+                r = "fixedtargetmanaged: rejected. Usage: combatai.fixedtargetmanaged [on|off]";
+            CombatAiLog.Log("[CONSOLE] combatai.fixedtargetmanaged " + string.Join(" ", args.ToArray()) + " -> " + r);
             return r;
         }
 
@@ -946,6 +1067,9 @@ namespace CombatAI
             if (a == "on" || a == "score" || a == "spread" || a == "spread-join-swap" || a == "spread-join-cache" || a == "spread-join" || a == "spread-path" || a == "spread-eval")
             {
                 CombatAiState.ManagedChargeTargets = false;
+                CombatAiState.FixedTargetManaged = false;
+                ManagedChargeTargeting.ClearFixedPairs();
+                NativeTargetScoring.ClearDemandAll();
                 NativeTargetTrace.ResetJoin();
                 NativeTargetScoring.CurrentSpreadMode = a == "spread-join-swap" ? NativeTargetScoring.SpreadMode.JoinSwap :
                     a == "spread-join-cache" ? NativeTargetScoring.SpreadMode.JoinCache :

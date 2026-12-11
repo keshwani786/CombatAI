@@ -182,7 +182,7 @@ namespace CombatAI
                     return;
                 }
                 bool sparKind = kind == CombatAiArenaKind.Spar || kind == CombatAiArenaKind.SparShield;
-                int opponents = (kind == CombatAiArenaKind.Duel || kind == CombatAiArenaKind.CavDuel) ? 1 : (kind == CombatAiArenaKind.GroupFight5v5 ? 2 * CombatAiState.GroupFightTeamSize : 2);
+                int opponents = (kind == CombatAiArenaKind.Duel || kind == CombatAiArenaKind.CavDuel) ? 1 : (kind == CombatAiArenaKind.GroupFight5v5 ? 2 * CombatAiState.GroupFightTeamSize - 1 : 2);
                 int aiTeams = (sparKind || kind == CombatAiArenaKind.GroupFight5v5) ? 2 : 1;
                 if (kind == CombatAiArenaKind.GroupFight5v5)
                 {

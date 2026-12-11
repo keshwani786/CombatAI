@@ -25,6 +25,18 @@ namespace CombatAI
         public enum Ph { Idle, Form, Advance, Wait, Fight }
         public static Ph Phase = Ph.Idle;
         public static bool FightStarted;
+
+        // The lineup machine (Form <=20 s + Advance <=45 s + Wait) took over a
+        // minute to reach Fight, so short fights never got there and the FSM
+        // never appeared. Managed Charge skips the walk: the fight starts at
+        // once; formation/back-line behaviour lives in the planner and FSM.
+        public static void SkipToFight()
+        {
+            Phase = Ph.Fight;
+            FightStarted = true;
+            _phaseAt = 0f;
+            Log("[GLINE] phase=Fight (managed Charge: lineup skipped)");
+        }
         public static bool Armed;
 
         private const float StageBackMeters = 5f;

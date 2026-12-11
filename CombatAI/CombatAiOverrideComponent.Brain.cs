@@ -1249,9 +1249,14 @@ namespace CombatAI
 
         // Channel-0 action-name check (same pattern as IsForeignDodgePlaying):
         // while a MasterStrike/Clinch clip plays we must not write combat flags.
-        private bool IsInMasterStrikeOrClinch()
+        private bool IsInMasterStrikeOrClinch() => IsInMasterStrikeOrClinch(Agent);
+
+        // True while the agent's upper-body clip is a MasterStrike or a clinch:
+        // an attack started into that window is the one that gets countered.
+        private static bool IsInMasterStrikeOrClinch(Agent agent)
         {
-            string n = Agent.GetCurrentAction(0).GetName();
+            if (agent == null) return false;
+            string n = agent.GetCurrentAction(0).GetName();
             return !string.IsNullOrEmpty(n)
                 && (n.IndexOf("masterstrike", System.StringComparison.OrdinalIgnoreCase) >= 0
                     || n.IndexOf("clinch", System.StringComparison.OrdinalIgnoreCase) >= 0);

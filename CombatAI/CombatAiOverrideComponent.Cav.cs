@@ -91,6 +91,14 @@ namespace CombatAI
         private bool _cavEscLogged;
         // speed-law state (research/17 model): desired speed + turn-rate measure
         private float _cavDesired;
+        private float _cavLeadT;          // intercept lead time (log/readback only)
+
+        // Turn/throttle coupling (movement only): above the first angle we stop
+        // feeding W and turn on A/D; above the second, momentum is beating the
+        // turn and S is applied; below TurnBrakeSpeed the horse can still rotate.
+        private const float CavAlignNoThrottleDeg = 25f;
+        private const float CavTurnHardDeg = 55f;
+        private const float CavTurnBrakeSpeed = 3.5f;
         private float _cavLastHdg = float.MinValue;
         private float _cavTurnRate;
         // spur pacing + speed-cap bookkeeping
@@ -434,8 +442,11 @@ namespace CombatAI
             {
                 case CavPhase.Charge:
                     {
-                        float t = MathF.Max(0f, MathF.Min(1.2f, dist / MathF.Max(selfSpd, 4f)));
-                        aim = tgtPos + tgtVelW * t;
+                        // Native mode-9 uses a constant lead (target pos + velocity
+                        // x DAT_180b27624). We solve the intercept instead, with a
+                        // longer cap while the player is running away.
+                        float leadCap = closing < -0.5f ? 2.4f : 1.5f;
+                        aim = CavInterceptPoint(selfPos, MathF.Max(selfSpd, 6f), tgtPos, tgtVelW, leadCap, out _cavLeadT);
                         // pursuit needs real speed -- catch a fleeing player,
                         // charge a distant one (user: "need speed to catch").
                         vPhase = closing < -0.5f || dist > 11f ? _cavMaxSpd * 0.8f : 8.5f;
@@ -528,6 +539,10 @@ namespace CombatAI
             float desired = MathF.Max(
                 _cavPhase == CavPhase.Escape || _cavPhase == CavPhase.HaltTurn ? 0f : 2.5f,
                 MathF.Min(vPhase, MathF.Min(vTurn, vObs)));
+            // Control before speed: keep the demand below the horse's ceiling
+            // unless it is already lined up, so a spur cannot run away with us.
+            if (_cavMaxSpdSet && absErrDeg > 20f)
+                desired = MathF.Min(desired, _cavMaxSpd * 0.85f);
             _cavDesired = desired;
 
             // +0x114 ceiling: bounds runaway a little above the demand; the
@@ -554,14 +569,33 @@ namespace CombatAI
                 // the sudden halt: brake while rolling, ease once ~stopped.
                 throttle = mountSpd > 0.5f ? -0.6f : -0.2f;
             }
+            else if (absErrDeg > CavTurnHardDeg && mountSpd > CavTurnBrakeSpeed)
+            {
+                // Momentum is beating the turn: hold S, not W. Holding S bleeds
+                // speed progressively, so a harder turn gets a deeper press --
+                // and it keeps the momentum we need to catch the target again.
+                throttle = absErrDeg > 75f ? -0.55f : -0.35f;
+            }
+            else if (absErrDeg > CavAlignNoThrottleDeg)
+            {
+                // Turn on A/D only: no forward demand while the nose is off the
+                // point, so the horse bleeds speed and the arc tightens.
+                throttle = 0f;
+            }
             else if (mountSpd < desired - 0.8f)
             {
+                // Lined up: accelerate according to how far the point still is.
                 throttle = 1f;
             }
             else if (mountSpd > desired + 3.5f)
             {
+                // Holding S decelerates progressively. The double-tap-down is a
+                // QUICK STOP that also kills the momentum we need to catch the
+                // target, so it is reserved for a deliberate halt -- never for a
+                // turn or an ordinary overspeed.
                 throttle = -0.5f;
-                if (now - _cavHaltAt > 1.4f)
+                bool deliberateStop = _cavPhase == CavPhase.HaltTurn || _cavPhase == CavPhase.Escape;
+                if (deliberateStop && now - _cavHaltAt > 1.4f)
                 {
                     _cavHaltAt = now;
                     try { Agent.EventControlFlags |= Agent.EventControlFlag.DoubleTapToDirectionDown; } catch { }
@@ -886,6 +920,41 @@ namespace CombatAI
             if (_cavPitCentre.LengthSquared < 0.0001f)
                 return (selfPos + tgtPos) * 0.5f;   // midpoint of both fighters
             return _cavPitCentre;
+        }
+
+        // Where to aim so the horse and the target arrive at the same place.
+        // Solves |target + v*t - self| = selfSpeed*t (quadratic). When the target
+        // is faster than us there is no solution; fall back to the farthest lead
+        // the cap allows so we still cut the corner instead of chasing the tail.
+        private static Vec2 CavInterceptPoint(Vec2 selfPos, float selfSpeed, Vec2 tgtPos, Vec2 tgtVel,
+            float maxLead, out float leadTime)
+        {
+            Vec2 rel = tgtPos - selfPos;
+            float a = Vec2.DotProduct(tgtVel, tgtVel) - selfSpeed * selfSpeed;
+            float b = 2f * Vec2.DotProduct(rel, tgtVel);
+            float c = Vec2.DotProduct(rel, rel);
+            leadTime = -1f;
+            if (MathF.Abs(a) < 0.01f)
+            {
+                if (MathF.Abs(b) > 0.0001f) leadTime = -c / b;
+            }
+            else
+            {
+                float disc = b * b - 4f * a * c;
+                if (disc >= 0f)
+                {
+                    float sq = MathF.Sqrt(disc);
+                    float t1 = (-b - sq) / (2f * a), t2 = (-b + sq) / (2f * a);
+                    float best = float.MaxValue;
+                    if (t1 > 0.05f && t1 < best) best = t1;
+                    if (t2 > 0.05f && t2 < best) best = t2;
+                    if (best < float.MaxValue) leadTime = best;
+                }
+            }
+            if (leadTime <= 0.05f || float.IsNaN(leadTime))
+                leadTime = MathF.Max(0.2f, MathF.Min(maxLead, MathF.Sqrt(c) / MathF.Max(selfSpeed, 4f)));
+            leadTime = MathF.Min(leadTime, maxLead);
+            return tgtPos + tgtVel * leadTime;
         }
     }
 }

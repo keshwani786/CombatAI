@@ -146,6 +146,7 @@
   <ItemGroup>
     <Compile Include="CombatAiSubModule.cs" />
     <Compile Include="CombatAiOverrideComponent.Cav.cs" />
+    <Compile Include="CavNativeRide.cs" />
     <Compile Include="ArenaCavalryPatch.cs" />
     <Compile Include="CombatAiArenaBehavior.cs" />
     <Compile Include="ArenaOverhaulBridge.cs" />
