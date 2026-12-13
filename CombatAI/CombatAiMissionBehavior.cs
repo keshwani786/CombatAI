@@ -163,7 +163,9 @@ namespace CombatAI
         // GroupFight5v5 menu entry (`combatai.groupsize <2..20>`). 5 == the
         // stock 5v5; AO reads the team-practice counts we push at arm time,
         // so size flows through the same spawn path.
-        public static int GroupFightTeamSize = 5;
+        // Default 2v2 (user directive: current test standard); combatai.groupsize
+        // overrides for the rest of the game session.
+        public static int GroupFightTeamSize = 2;
 
         // Session 47 defense brain (combatai.brain): independent switches for
         // the three decision systems and the initiative/dodge-out layer.
