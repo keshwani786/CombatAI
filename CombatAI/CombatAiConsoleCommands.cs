@@ -1021,6 +1021,34 @@ namespace CombatAI
             return r;
         }
 
+        // combatai.nativemarch [on|off] -- research-28 native-shaped charge
+        // movement (standoff-orbit) in full-bypass managed scope. Off = the
+        // legacy beeline march. Default on.
+        [CommandLineFunctionality.CommandLineArgumentFunction("nativemarch", "combatai")]
+        public static string NativeMarchCmd(List<string> args)
+        {
+            string a = args.Count > 0 ? args[0].Trim().ToLowerInvariant() : "";
+            string r;
+            if (a == "on")
+            {
+                CombatAiState.ManagedNativeMarch = true;
+                r = "nativemarch: ON -- native standoff-orbit charge movement in managed scope.";
+            }
+            else if (a == "off")
+            {
+                CombatAiState.ManagedNativeMarch = false;
+                r = "nativemarch: OFF -- legacy beeline march in managed scope.";
+            }
+            else if (a == "" || a == "status")
+            {
+                r = $"nativemarch is {(CombatAiState.ManagedNativeMarch ? "ON" : "OFF")}. Usage: combatai.nativemarch [on|off]";
+            }
+            else
+                r = "nativemarch: rejected. Usage: combatai.nativemarch [on|off]";
+            CombatAiLog.Log("[CONSOLE] combatai.nativemarch " + string.Join(" ", args.ToArray()) + " -> " + r);
+            return r;
+        }
+
         [CommandLineFunctionality.CommandLineArgumentFunction("fixedtargetmanaged", "combatai")]
         public static string FixedTargetManagedCmd(List<string> args)
         {

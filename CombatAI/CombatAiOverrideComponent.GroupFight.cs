@@ -748,9 +748,12 @@ namespace CombatAI
             else
             {
                 // nativemove OFF fallback + the anchor (non-gtnative) path:
-                // the a069e7f march, nothing else.
+                // the a069e7f march, nothing else. FULL-BYPASS managed scope
+                // uses the research-28 native-shaped standoff-orbit instead.
                 _gfTranslating = false;
-                _rigGoal = PairMarchGoal(toP, pd, reach);
+                _rigGoal = managedOwnsTargets && CombatAiState.ManagedNativeMarch && CombatLive(_gfPair)
+                    ? NativeMarchGoal(toP, pd, reach, _gfPair)
+                    : PairMarchGoal(toP, pd, reach);
                 GroupSurroundings(_gfPair, false);
             }
             for (int i = 0; i < _gfLookScan.Count; i++)
@@ -1208,6 +1211,15 @@ namespace CombatAI
             if (pd <= reach * 0.95f) { _gpairSide = 0; return Vec2.Zero; }
             _pairWantsMove = true;
             float mag = pd < reach * 1.6f ? 0.6f : 1f;   // taper the last stretch
+            return MarchAvoid(dir, mag, pd);
+        }
+
+        // The shared avoidance tail of the march: wall veto, then a friendly
+        // body inside the command cone (closer than the destination) produces
+        // a latched ~55deg sidestep on the freer side instead of a veto.
+        // pdGoal = distance to the destination the march is driving at.
+        private Vec2 MarchAvoid(Vec2 dir, float mag, float pdGoal)
+        {
             _gpairWall = _clear.WallFree(Agent, dir, _brainClock);
             if (_gpairWall < 0.30f) { _gpairSide = 0; return Vec2.Zero; }
             // Native occupancy rule (research 13 sec.4): enemy bodies never
@@ -1215,7 +1227,7 @@ namespace CombatAI
             // sidesteps; enemies are pushed through (it's a melee).
             float bodyD = _clear.NearestAgentInDir(Agent, dir, nonEnemiesOnly: true);
             _gpairBody = bodyD;
-            bool bodyAhead = bodyD > 0f && bodyD < pd - 0.35f;
+            bool bodyAhead = bodyD > 0f && bodyD < pdGoal - 0.35f;
             bool stuckBlocked = _clear.Watch.IsBlocked(dir, _brainClock);
             if (!bodyAhead && !stuckBlocked)
             {
@@ -1235,6 +1247,103 @@ namespace CombatAI
                 return new Vec2(esc.x * mag, esc.y * mag);
             }
             return Vec2.Zero;
+        }
+
+        // Native-shaped charge movement (research 28, decoded from Retail
+        // 1.4.5 steer_submit_chase 6c46a0): there is NO slot ring in native
+        // charge -- the goal is a STANDOFF-ORBIT point around the victim.
+        // Far: intercept-lead chase straight at the victim. Close: the goal
+        // is victimPos + velocityLead - orbitDir * standoff, where orbitDir
+        // is a persistent per-agent vector re-rotated by a random +-45deg
+        // every ~1.6s (the native xorshift/timer mechanism at pathObj+0x11e0)
+        // -- fighters never stand statue-still, they keep drifting around the
+        // victim. Standoff widens when the victim is mid-swing (back off the
+        // arc), tightens when the victim is crowded (press the distracted).
+        private const float NmCloseGate = 3.0f;        // x reach: far->close transition
+        private const float NmLeadFar = 0.4f;          // intercept lead seconds, far phase
+        private const float NmLeadClose = 0.25f;       // lead seconds, close phase
+        private const float NmStandoffBase = 0.85f;    // x reach
+        private const float NmStandoffAtk = 0.5f;      // +x reach when victim mid-attack
+        private const float NmStandoffCrowd = 0.8f;    // x when victim crowded
+        private const float NmStandoffFloor = 0.55f;   // x reach minimum
+        private const float NmReroll = 1.6f;           // orbit re-roll base seconds
+        private const float NmOrbitMaxRot = 0.785398f; // +-45 deg per re-roll (native constant)
+        private const float NmArriveIn = 0.3f, NmArriveOut = 0.45f;
+
+        private Vec2 _nmOrbit;
+        private float _nmRerollAt = -99f;
+        private bool _nmArrived;
+        private int _nmOrbitVictim = -1;
+        private readonly System.Collections.Generic.List<int> _nmAtkList = new System.Collections.Generic.List<int>(8);
+        private float _nmStandoffLast;   // diagnostics
+
+        private Vec2 NativeMarchGoal(Vec2 toP, float pd, float reach, Agent victim)
+        {
+            _gpairWall = -1f; _gpairBody = -1f;
+            _pairWantsMove = false;
+            if (pd < 0.0001f || !CombatLive(victim)) { _gpairSide = 0; return Vec2.Zero; }
+            Vec2 pos = Agent.Position.AsVec2;
+            Vec2 vPos = victim.Position.AsVec2;
+            Vec2 vVel = victim.GetCurrentVelocity();
+            float closeGate = reach * NmCloseGate;
+
+            if (pd > closeGate)
+            {
+                // FAR (research 28 sec.2a): straight chase, velocity-lead intercept.
+                Vec2 aim = new Vec2(vPos.x + vVel.x * NmLeadFar - pos.x,
+                                    vPos.y + vVel.y * NmLeadFar - pos.y);
+                float ad = aim.Length;
+                if (ad < 0.0001f) { _gpairSide = 0; return Vec2.Zero; }
+                _nmArrived = false;
+                _pairWantsMove = true;
+                return MarchAvoid(new Vec2(aim.x / ad, aim.y / ad), 1f, ad);
+            }
+
+            // CLOSE (research 28 sec.2b): standoff-orbit.
+            if (_nmOrbitVictim != victim.Index || _nmOrbit.LengthSquared < 0.25f)
+            {
+                _nmOrbitVictim = victim.Index;
+                _nmOrbit = new Vec2(toP.x / pd, toP.y / pd);   // hold my current side first
+                _nmRerollAt = _brainClock + NmReroll * (0.75f + 0.5f * ((Agent.Index * 37 % 100) / 100f));
+            }
+            if (_brainClock >= _nmRerollAt)
+            {
+                float ang = (float)(DuelRng.NextDouble() * 2.0 - 1.0) * NmOrbitMaxRot;
+                _nmOrbit = RotDir(_nmOrbit, ang);
+                _nmRerollAt = _brainClock + NmReroll * (0.75f + 0.5f * ((Agent.Index * 37 % 100) / 100f));
+            }
+
+            bool victimAttacking = false;
+            try
+            {
+                Agent.ActionStage vst = victim.GetCurrentActionStage(1);
+                victimAttacking = vst == Agent.ActionStage.AttackReady
+                    || vst == Agent.ActionStage.AttackQuickReady
+                    || vst == Agent.ActionStage.AttackRelease;
+            }
+            catch (System.Exception) { }
+            _nmAtkList.Clear();
+            int atkN = ManagedChargeTargeting.MatrixAttackersOn(victim.Index, _nmAtkList, 4);
+
+            float standoff = reach * NmStandoffBase;
+            if (victimAttacking) standoff += reach * NmStandoffAtk;
+            if (atkN >= 2) standoff *= NmStandoffCrowd;
+            float floor = reach * NmStandoffFloor;
+            if (standoff < floor) standoff = floor;
+            _nmStandoffLast = standoff;
+
+            float sx = vPos.x + vVel.x * NmLeadClose - _nmOrbit.x * standoff;
+            float sy = vPos.y + vVel.y * NmLeadClose - _nmOrbit.y * standoff;
+            float vx = sx - pos.x, vy = sy - pos.y;
+            float d = (float)System.Math.Sqrt(vx * vx + vy * vy);
+
+            if (_nmArrived) { if (d > NmArriveOut) _nmArrived = false; }
+            else if (d < NmArriveIn) _nmArrived = true;
+            if (_nmArrived || d < 0.001f) { _gpairSide = 0; return Vec2.Zero; }
+
+            _pairWantsMove = true;
+            float mag = d < 0.9f ? 0.6f : 1f;   // taper into the stand point
+            return MarchAvoid(new Vec2(vx / d, vy / d), mag, d + 0.35f);
         }
 
         private int PickMarchSide(Vec2 dir)
