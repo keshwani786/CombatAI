@@ -751,8 +751,8 @@ namespace CombatAI
                 // the a069e7f march, nothing else. FULL-BYPASS managed scope
                 // uses the research-28 native-shaped standoff-orbit instead.
                 _gfTranslating = false;
-                _rigGoal = managedOwnsTargets && CombatAiState.ManagedNativeMarch && CombatLive(_gfPair)
-                    ? NativeMarchGoal(toP, pd, reach, _gfPair)
+                _rigGoal = managedOwnsTargets && CombatAiState.ManagedNativeMarch
+                    ? (CombatLive(_gfPair) ? NativeMarchGoal(toP, pd, reach, _gfPair) : NativeRegroupGoal())
                     : PairMarchGoal(toP, pd, reach);
                 GroupSurroundings(_gfPair, false);
             }
@@ -1259,6 +1259,15 @@ namespace CombatAI
         // -- fighters never stand statue-still, they keep drifting around the
         // victim. Standoff widens when the victim is mid-swing (back off the
         // arc), tightens when the victim is crowded (press the distracted).
+        //
+        // research 29 movement layer (user spec): agents advance TOGETHER,
+        // roughly in line -- the far chase is blended toward the group
+        // forward with a bounded depth-alignment + lateral-spacing cohesion
+        // term (position is a preference, never a constraint). When the
+        // lines meet both sides hover at 1.5-2x reach and dart in to strike
+        // range and back out on a jittered rhythm ("moves back and forth so
+        // they can quickly come in combat range and attack"). The band/dart
+        // cycle only changes the STANDOFF radius of the same orbit goal.
         private const float NmCloseGate = 3.0f;        // x reach: far->close transition
         private const float NmLeadFar = 0.4f;          // intercept lead seconds, far phase
         private const float NmLeadClose = 0.25f;       // lead seconds, close phase
@@ -1269,6 +1278,18 @@ namespace CombatAI
         private const float NmReroll = 1.6f;           // orbit re-roll base seconds
         private const float NmOrbitMaxRot = 0.785398f; // +-45 deg per re-roll (native constant)
         private const float NmArriveIn = 0.3f, NmArriveOut = 0.45f;
+        // research 29 advance cohesion (step 1)
+        private const float NmCohesionRange = 6.0f;    // neighbour scan radius (m)
+        private const float NmDepthDead = 0.75f;       // depth dead zone (m): inside = no correction
+        private const float NmSpacingDist = 1.6f;      // lateral spacing repulsion radius (m)
+        private const float NmSpacingGain = 0.55f;     // lateral push scale
+        private const float NmChaseFar = 0.35f;        // chase weight far away (rest = group forward)
+        private const float NmBlendSpanR = 4.0f;       // x reach: blend span above closeGate
+        // research 29 line band + dart (step 2)
+        private const float NmBandBase = 1.75f;        // x reach: line staging band centre (1.5-2.0)
+        private const float NmBandSwing = 0.25f;       // +x reach band widening when victim mid-swing
+        private const float NmDartMax = 2.2f;          // max dart-in seconds
+        private const float NmDartWaitMin = 0.8f, NmDartWaitMax = 2.0f;
 
         private Vec2 _nmOrbit;
         private float _nmRerollAt = -99f;
@@ -1276,6 +1297,13 @@ namespace CombatAI
         private int _nmOrbitVictim = -1;
         private readonly System.Collections.Generic.List<int> _nmAtkList = new System.Collections.Generic.List<int>(8);
         private float _nmStandoffLast;   // diagnostics
+        private float _nmNextDartAt = -99f;
+        private bool _nmDarting;
+        private float _nmDartAt;
+        private int _nmDartVictim = -1;
+        private float _nmLogAt = -99f;
+        private static int _nmLogCount;
+        private const int MaxNmLogs = 1200;
 
         private Vec2 NativeMarchGoal(Vec2 toP, float pd, float reach, Agent victim)
         {
@@ -1289,17 +1317,45 @@ namespace CombatAI
 
             if (pd > closeGate)
             {
-                // FAR (research 28 sec.2a): straight chase, velocity-lead intercept.
+                // FAR (research 29 step 1): advance WITH the group. The
+                // research-28 straight chase is blended toward the group
+                // forward direction (line push) and returns to full chase as
+                // the fighter closes to the gate.
                 Vec2 aim = new Vec2(vPos.x + vVel.x * NmLeadFar - pos.x,
                                     vPos.y + vVel.y * NmLeadFar - pos.y);
                 float ad = aim.Length;
                 if (ad < 0.0001f) { _gpairSide = 0; return Vec2.Zero; }
+                Vec2 chase = new Vec2(aim.x / ad, aim.y / ad);
+                Vec2 dir = chase;
+                float speed = 1f;
+                float align = 0f;
+                Vec2 fwd = NmGroupForward();
+                if (fwd.LengthSquared > 0.25f)
+                {
+                    float t = MathF.Min(1f, MathF.Max(0f, (pd - closeGate) / (reach * NmBlendSpanR)));
+                    float wChase = 1f - t * (1f - NmChaseFar);
+                    Vec2 blend = new Vec2(chase.x * wChase + fwd.x * (1f - wChase),
+                                          chase.y * wChase + fwd.y * (1f - wChase));
+                    float bl = blend.Length;
+                    if (bl > 0.0001f) dir = new Vec2(blend.x / bl, blend.y / bl);
+                    NmCohesion(fwd, out float speedScale, out Vec2 lat, out align);
+                    speed = speedScale;
+                    if (lat.LengthSquared > 0.0001f)
+                    {
+                        Vec2 mixed = new Vec2(dir.x + lat.x, dir.y + lat.y);
+                        float ml = mixed.Length;
+                        if (ml > 0.0001f) dir = new Vec2(mixed.x / ml, mixed.y / ml);
+                    }
+                }
                 _nmArrived = false;
                 _pairWantsMove = true;
-                return MarchAvoid(new Vec2(aim.x / ad, aim.y / ad), 1f, ad);
+                NmNoteLog("adv", pd, align, 0f, speed);
+                return MarchAvoid(dir, speed, pd);
             }
 
-            // CLOSE (research 28 sec.2b): standoff-orbit.
+            // CLOSE (research 28 sec.2b + research 29 step 2): standoff-orbit
+            // around the victim, with the standoff driven by the band/dart
+            // cycle below.
             if (_nmOrbitVictim != victim.Index || _nmOrbit.LengthSquared < 0.25f)
             {
                 _nmOrbitVictim = victim.Index;
@@ -1325,11 +1381,50 @@ namespace CombatAI
             _nmAtkList.Clear();
             int atkN = ManagedChargeTargeting.MatrixAttackersOn(victim.Index, _nmAtkList, 4);
 
-            float standoff = reach * NmStandoffBase;
-            if (victimAttacking) standoff += reach * NmStandoffAtk;
-            if (atkN >= 2) standoff *= NmStandoffCrowd;
-            float floor = reach * NmStandoffFloor;
-            if (standoff < floor) standoff = floor;
+            // Band/dart cycle: hold the 1.5-2x reach band, dart in to strike
+            // range on a jittered rhythm (or immediately if the FSM is mid-
+            // swing -- an in-flight attack is never abandoned), fight, then
+            // back out to the band once the swing resolves to Approach.
+            if (_nmDartVictim != victim.Index)
+            {
+                _nmDartVictim = victim.Index;
+                _nmDarting = false;
+                _nmNextDartAt = _brainClock + NmDartWait();
+            }
+            bool inSwing = _duelState != DuelState.Approach;
+            if (!_nmDarting)
+            {
+                if (inSwing || _brainClock >= _nmNextDartAt)
+                {
+                    _nmDarting = true;
+                    _nmDartAt = _brainClock;
+                }
+            }
+            else if (_brainClock - _nmDartAt >= NmDartMax && _duelState == DuelState.Approach)
+            {
+                _nmDarting = false;
+                _nmNextDartAt = _brainClock + NmDartWait();
+            }
+
+            float standoff;
+            string phase;
+            if (_nmDarting)
+            {
+                // Strike standoff: the decoded native formula (research 28).
+                standoff = reach * NmStandoffBase;
+                if (victimAttacking) standoff += reach * NmStandoffAtk;
+                if (atkN >= 2) standoff *= NmStandoffCrowd;
+                float floor = reach * NmStandoffFloor;
+                if (standoff < floor) standoff = floor;
+                phase = "dart";
+            }
+            else
+            {
+                // Line band: 1.5-2x reach; widen slightly when the victim swings.
+                standoff = reach * NmBandBase;
+                if (victimAttacking) standoff += reach * NmBandSwing;
+                phase = "band";
+            }
             _nmStandoffLast = standoff;
 
             float sx = vPos.x + vVel.x * NmLeadClose - _nmOrbit.x * standoff;
@@ -1339,11 +1434,124 @@ namespace CombatAI
 
             if (_nmArrived) { if (d > NmArriveOut) _nmArrived = false; }
             else if (d < NmArriveIn) _nmArrived = true;
-            if (_nmArrived || d < 0.001f) { _gpairSide = 0; return Vec2.Zero; }
+            if (_nmArrived || d < 0.001f)
+            {
+                _gpairSide = 0;
+                NmNoteLog(phase, pd, 0f, standoff, 0f);
+                return Vec2.Zero;
+            }
 
             _pairWantsMove = true;
             float mag = d < 0.9f ? 0.6f : 1f;   // taper into the stand point
+            NmNoteLog(phase, pd, 0f, standoff, mag);
             return MarchAvoid(new Vec2(vx / d, vy / d), mag, d + 0.35f);
+        }
+
+        private float NmDartWait()
+            => NmDartWaitMin + (float)DuelRng.NextDouble() * (NmDartWaitMax - NmDartWaitMin);
+
+        // research 29: group forward = friendly centroid -> enemy centroid over
+        // live human combatants (arena: roster members only -- the arena master
+        // and spectators are human too and must not pull the line).
+        private Vec2 NmGroupForward()
+        {
+            Mission m = Agent.Mission;
+            if (m == null) return Vec2.Zero;
+            bool arena = CombatAiState.ArenaFightActive;
+            Vec2 allySum = Vec2.Zero, enemySum = Vec2.Zero;
+            int nA = 0, nE = 0;
+            foreach (Agent a in m.Agents)
+            {
+                if (!CombatLive(a) || !a.IsHuman) continue;
+                if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
+                Vec2 p = a.Position.AsVec2;
+                if (a == Agent || !Agent.IsEnemyOf(a)) { allySum = new Vec2(allySum.x + p.x, allySum.y + p.y); nA++; }
+                else { enemySum = new Vec2(enemySum.x + p.x, enemySum.y + p.y); nE++; }
+            }
+            if (nA == 0 || nE == 0) return Vec2.Zero;
+            Vec2 f = new Vec2(enemySum.x / nE - allySum.x / nA, enemySum.y / nE - allySum.y / nA);
+            float l = f.Length;
+            return l > 0.001f ? new Vec2(f.x / l, f.y / l) : Vec2.Zero;
+        }
+
+        // research 29 step 1: local line alignment + lateral spacing. Position
+        // is a preference: a leader is slowed (never pulled backward), a
+        // trailer keeps full speed, and a crowding neighbour gets a soft
+        // lateral push. Dead zones keep the corrections quiet.
+        private void NmCohesion(Vec2 fwd, out float speedScale, out Vec2 lateralPush, out float meanDepth)
+        {
+            speedScale = 1f; lateralPush = Vec2.Zero; meanDepth = 0f;
+            Mission m = Agent.Mission;
+            if (m == null) return;
+            bool arena = CombatAiState.ArenaFightActive;
+            Vec2 pos = Agent.Position.AsVec2;
+            Vec2 lat = new Vec2(-fwd.y, fwd.x);
+            float depthSum = 0f, latPush = 0f;
+            int n = 0;
+            foreach (Agent a in m.Agents)
+            {
+                if (a == null || a == Agent || !CombatLive(a) || !a.IsHuman || Agent.IsEnemyOf(a)) continue;
+                if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
+                Vec2 d = new Vec2(a.Position.AsVec2.x - pos.x, a.Position.AsVec2.y - pos.y);
+                float dist = d.Length;
+                if (dist > NmCohesionRange || dist < 0.01f) continue;
+                depthSum += Vec2.DotProduct(d, fwd);   // + = ally ahead of me
+                n++;
+                if (dist < NmSpacingDist)
+                {
+                    float latD = Vec2.DotProduct(d, lat);   // + = ally on my left
+                    latPush -= (latD >= 0f ? 1f : -1f) * (1f - dist / NmSpacingDist);
+                }
+            }
+            if (n == 0) return;
+            meanDepth = depthSum / n;
+            if (meanDepth < -NmDepthDead) speedScale = 0.65f;   // ahead of my line: slow down
+            if (MathF.Abs(latPush) > 0.001f)
+            {
+                float mag = MathF.Min(NmSpacingGain, MathF.Abs(latPush) * NmSpacingGain);
+                lateralPush = new Vec2(lat.x * (latPush >= 0f ? mag : -mag),
+                                       lat.y * (latPush >= 0f ? mag : -mag));
+            }
+        }
+
+        // research 29: no live target -> rejoin the group (nearest ally, else
+        // the nearest enemy) instead of standing still.
+        private Vec2 NativeRegroupGoal()
+        {
+            _gpairWall = -1f; _gpairBody = -1f;
+            _pairWantsMove = false;
+            Mission m = Agent.Mission;
+            if (m == null) { _gpairSide = 0; return Vec2.Zero; }
+            bool arena = CombatAiState.ArenaFightActive;
+            Vec2 pos = Agent.Position.AsVec2;
+            Agent bestAlly = null, bestEnemy = null;
+            float bestAD = float.MaxValue, bestED = float.MaxValue;
+            foreach (Agent a in m.Agents)
+            {
+                if (!CombatLive(a) || !a.IsHuman || a == Agent) continue;
+                if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
+                float dist = new Vec2(a.Position.AsVec2.x - pos.x, a.Position.AsVec2.y - pos.y).Length;
+                if (Agent.IsEnemyOf(a)) { if (dist < bestED) { bestED = dist; bestEnemy = a; } }
+                else if (dist < bestAD) { bestAD = dist; bestAlly = a; }
+            }
+            Agent go = bestAlly != null ? bestAlly : bestEnemy;
+            if (go == null) { _gpairSide = 0; return Vec2.Zero; }
+            Vec2 to = new Vec2(go.Position.AsVec2.x - pos.x, go.Position.AsVec2.y - pos.y);
+            float td = to.Length;
+            if (td < 0.6f) { _gpairSide = 0; return Vec2.Zero; }
+            _pairWantsMove = true;
+            float mag = td > 2.5f ? 1f : 0.6f;
+            NmNoteLog("regroup", td, 0f, 0f, mag);
+            return MarchAvoid(new Vec2(to.x / td, to.y / td), mag, td);
+        }
+
+        private void NmNoteLog(string phase, float pd, float align, float standoff, float speed)
+        {
+            if (_nmLogCount >= MaxNmLogs || _brainClock - _nmLogAt < 0.75f) return;
+            _nmLogAt = _brainClock;
+            _nmLogCount++;
+            CombatAiLog.Log($"[NMOVE] Agent #{Agent.Index}: phase={phase} dart={(_nmDarting ? 1 : 0)} " +
+                $"pd={pd:F2} align={align:F2} standoff={standoff:F2} speed={speed:F2}");
         }
 
         private int PickMarchSide(Vec2 dir)
