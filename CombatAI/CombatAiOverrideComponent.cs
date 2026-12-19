@@ -4990,6 +4990,13 @@ namespace CombatAI
                 return null;
             if (GroupLockDefense)
             {
+                // Managed scope (user spec): DEFENSE IS TARGET-FREE. A
+                // non-target enemy releasing a swing at us is answered with
+                // the same spar side-threat defense as the target's attack
+                // (normal duel defense). The managed matrix is the only
+                // target authority -- the attacker's native lock is parallel
+                // noise under full bypass and must not gate this scan.
+                bool managed = ManagedChargeTargeting.ManagedScope(m);
                 Agent gb = null; float gbd = float.MaxValue;
                 foreach (Agent a in m.Agents)
                 {
@@ -5002,7 +5009,9 @@ namespace CombatAI
                     // no registry. Only a release whose lock is ON ME counts
                     // as incoming. The free-fallback keeps the claim check
                     // (a free attacker's lock sits at -1 mid-chain).
-                    bool aimed = a.GetTargetAgent() == Agent
+                    // Managed scope: any enemy release in reach counts.
+                    bool aimed = managed
+                        || a.GetTargetAgent() == Agent
                         || (GroupUpDownOnly && GroupAimedAtMe(a));
                     if (!aimed)
                         continue;
