@@ -97,7 +97,7 @@ namespace CombatAI
         // the pairwise passes; soft write holds are handled by CanTrade instead.
         private static bool Locked(Fighter f) => f.Held || f.JointPick >= 0;
 
-        private static bool HoldActive(Fighter f)
+        internal static bool HoldActive(Fighter f)
             => !f.CurrentBlocked && f.HoldTarget >= 0 && f.HoldTarget == f.Current && f.HoldAge < HoldSeconds;
 
         internal readonly struct Candidate
@@ -169,7 +169,7 @@ namespace CombatAI
         // fighting it rather than walking to it. Sticky fighters are never
         // rearranged by geometric passes; only structural rules move them
         // (mutual self-defence, anti-pile peel, invalid target).
-        private static bool InMeleeContact(Fighter f, Candidate[] options)
+        internal static bool InMeleeContact(Fighter f, Candidate[] options)
             => f.Current >= 0 && TryOption(options, f.Current, out Candidate c) && EffectiveDistance(c) <= MeleeStickMeters;
 
         private static bool CanTrade(Fighter f, Candidate old, Candidate next, float gain)
@@ -181,7 +181,7 @@ namespace CombatAI
             return !HoldActive(f) || (f.HoldAge >= 0.45f && gain >= 0f);
         }
 
-        private static bool CurrentThreat(Fighter f, Candidate[] options)
+        internal static bool CurrentThreat(Fighter f, Candidate[] options)
             => !f.CurrentBlocked && (f.CurrentIncoming || (TryOption(options, f.Current, out Candidate old) && Threat(old) != 0));
 
         // Plan both sides of an opening from the same geometry snapshot. This
@@ -1400,7 +1400,7 @@ namespace CombatAI
             AddClaim(claims, picks[index], +1);
         }
 
-        private static Candidate[] SortedCopy(Candidate[] source)
+        internal static Candidate[] SortedCopy(Candidate[] source)
         {
             if (source == null || source.Length == 0) return new Candidate[0];
             Candidate[] copy = (Candidate[])source.Clone();
@@ -1418,7 +1418,7 @@ namespace CombatAI
             return copy;
         }
 
-        private static bool TryOption(Candidate[] options, int id, out Candidate found)
+        internal static bool TryOption(Candidate[] options, int id, out Candidate found)
         {
             for (int i = 0; i < options.Length; i++)
                 if (options[i].Id == id)
@@ -1430,10 +1430,10 @@ namespace CombatAI
             return false;
         }
 
-        private static int Claims(Dictionary<int, int> claims, int id)
+        internal static int Claims(Dictionary<int, int> claims, int id)
             => id >= 0 && claims.TryGetValue(id, out int count) ? count : 0;
 
-        private static void AddClaim(Dictionary<int, int> claims, int id, int delta)
+        internal static void AddClaim(Dictionary<int, int> claims, int id, int delta)
         {
             if (id < 0) return;
             int count = Claims(claims, id) + delta;

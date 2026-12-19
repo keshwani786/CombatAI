@@ -192,6 +192,7 @@
     <Compile Include="JoinSwapPolicy.cs" />
     <Compile Include="ManagedChargeTargeting.cs" />
     <Compile Include="ManagedChargeTargetPlanner.cs" />
+    <Compile Include="ManagedSuggestCommit.cs" />
     <Compile Include="NativeTargetTrace.Join.cs" />
     <Compile Include="NativeTargetTrace.JoinCache.cs" />
     <Compile Include="NativeTargetTrace.JoinSwap.cs" />

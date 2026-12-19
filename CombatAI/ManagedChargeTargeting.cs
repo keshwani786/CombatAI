@@ -121,6 +121,12 @@ namespace CombatAI
         private float _nextHeartbeat;
         private float _logNow;
         private readonly HashSet<int> _wroteThisPass = new HashSet<int>();
+        // research/30: sustained local pressure (victim id -> seconds under
+        // 2+ local attackers, decayed) -- the 5s help rule reads this.
+        private readonly Dictionary<int, float> _pressuredFor = new Dictionary<int, float>();
+        private float _lastPassAt = -1f;
+        // research/30: enemies with no other enemy within 3m (scattered contacts).
+        private readonly HashSet<int> _loneEnemies = new HashSet<int>();
 
         private void Pub(string text)
         {
@@ -293,6 +299,10 @@ namespace CombatAI
             _fixedAssignments.Clear();
             _fixedSharedActors.Clear();
             _fixedPrimed = false;
+            _pressuredFor.Clear();
+            _lastPassAt = -1f;
+            _loneEnemies.Clear();
+            ManagedSuggestCommit.Reset();
             McLog.Reset();
         }
 
@@ -578,6 +588,44 @@ namespace CombatAI
                     targets[agent] = _owned.TryGetValue(agent, out Agent fixedTarget) ? fixedTarget : null;
             }
             Dictionary<Agent, int> pressure = CountLocalAttackers(targets, samples, arena, out HashSet<Agent> closeMelee);
+            // research/30: time-weighted sustained pressure (2+ local attackers
+            // held for >= 5s) feeds the commitment help rule.
+            float passDt = _lastPassAt < 0f ? 0f : MathF.Max(0f, now - _lastPassAt);
+            _lastPassAt = now;
+            if (passDt > 0f)
+            {
+                var decayKeys = new List<int>(_pressuredFor.Keys);
+                foreach (int id in decayKeys)
+                {
+                    bool stillPressed = agentById.TryGetValue(id, out Agent pa)
+                        && pressure.TryGetValue(pa, out int pc) && pc >= 2;
+                    if (stillPressed) continue;
+                    float v = _pressuredFor[id] - passDt * 0.5f;
+                    if (v <= 0f) _pressuredFor.Remove(id); else _pressuredFor[id] = v;
+                }
+                foreach (KeyValuePair<Agent, int> kv in pressure)
+                {
+                    if (kv.Value < 2) continue;
+                    _pressuredFor[kv.Key.Index] = (_pressuredFor.TryGetValue(kv.Key.Index, out float oldP) ? oldP : 0f) + passDt;
+                }
+            }
+            // research/30: scattered contacts -- enemies with no other enemy
+            // within 3m are tagged lone for the suggestion layer.
+            _loneEnemies.Clear();
+            foreach (KeyValuePair<int, List<AgentSample>> lonePool in targetPoolByTeam)
+            {
+                List<AgentSample> pool = lonePool.Value;
+                for (int la = 0; la < pool.Count; la++)
+                {
+                    bool lone = true;
+                    for (int lb = 0; lb < pool.Count; lb++)
+                    {
+                        if (la == lb) continue;
+                        if ((pool[la].Position.AsVec2 - pool[lb].Position.AsVec2).LengthSquared <= 9f) { lone = false; break; }
+                    }
+                    if (lone) _loneEnemies.Add(pool[la].Id);
+                }
+            }
             // Enemies currently attacking an ally who is under two or more local
             // threats: these are the help candidates, considered out to 20 m.
             var pressuredAllyHint = new HashSet<int>();
@@ -715,8 +763,19 @@ namespace CombatAI
                 FinishManagedPass(now, ordered, snapshots, externalByTeam, pathQueries, fixedPassMs);
                 return;
             }
-            ManagedChargeTargetPlanner.SeedOpenings(roster, externalByTeam);
-            List<ManagedChargeTargetPlanner.JointPlan> joints = ManagedChargeTargetPlanner.PlanJoint(roster.ToArray(), externalByTeam, _swaps, now);
+            List<ManagedChargeTargetPlanner.JointPlan> joints;
+            if (CombatAiState.ManagedSuggestCommit)
+            {
+                // research/30: the commitment layer replaces the planner's
+                // enforced assignment + joint/exchange machinery; arbitration
+                // resolves duplicate claims instead.
+                joints = new List<ManagedChargeTargetPlanner.JointPlan>();
+            }
+            else
+            {
+                ManagedChargeTargetPlanner.SeedOpenings(roster, externalByTeam);
+                joints = ManagedChargeTargetPlanner.PlanJoint(roster.ToArray(), externalByTeam, _swaps, now);
+            }
             ApplyExcursions(roster, now);
             _swaps.Prune(now);
             if (McLog.Mode >= 2)
@@ -727,8 +786,18 @@ namespace CombatAI
             foreach (KeyValuePair<int, List<ActorSnapshot>> teamPair in teams)
             {
                 externalByTeam.TryGetValue(teamPair.Key, out Dictionary<int, int> external);
-                int[] picks = ManagedChargeTargetPlanner.Plan(fightersByTeam[teamPair.Key],
-                    external ?? new Dictionary<int, int>(), _swaps, now, recordSwaps: false, approachSavings: approachSavings);
+                int[] picks;
+                if (CombatAiState.ManagedSuggestCommit)
+                {
+                    picks = ManagedSuggestCommit.Commit(fightersByTeam[teamPair.Key],
+                        external ?? new Dictionary<int, int>(), _pressuredFor, _loneEnemies, now,
+                        agentById, StruckSince);
+                }
+                else
+                {
+                    picks = ManagedChargeTargetPlanner.Plan(fightersByTeam[teamPair.Key],
+                        external ?? new Dictionary<int, int>(), _swaps, now, recordSwaps: false, approachSavings: approachSavings);
+                }
                 CollectTeamPlan(mission, arena, teamPair.Value, picks, agentById, allPublications, desiredByActor);
             }
             for (int g = 0; g < joints.Count; g++)
@@ -1263,6 +1332,16 @@ namespace CombatAI
             foreach (ActorSnapshot snapshot in _lastSnapshots.Values)
                 if (snapshot.Agent != null && snapshot.Id == id) return snapshot.Agent;
             return null;
+        }
+
+        // research/30: has actorId struck targetId since `since`? -- the temp
+        // quick switch ends early on a hit ("completed-by-hit").
+        private bool StruckSince(int actorId, int targetId, float since)
+        {
+            Agent self = AgentById(actorId), victim = AgentById(targetId);
+            return self != null && victim != null
+                && _recentHits.TryGetValue(victim, out var hit)
+                && ReferenceEquals(hit.Attacker, self) && hit.Time >= since;
         }
 
         // Candidate targets the FSM may demand, best first, current target excluded.

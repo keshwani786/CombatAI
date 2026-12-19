@@ -145,6 +145,7 @@ namespace CombatAI
         public static bool GfQuick = true;      // clean-1v1 one-swing side switches (layer excursion)
         public static bool GfNativemove = true; // group legs belong to native (off = a069e7f march)
         public static bool ManagedNativeMarch = true; // research 28 native-shaped charge movement in managed scope (off = legacy beeline march)
+        public static bool ManagedSuggestCommit = true; // research 30 suggestion->commitment target layer (off = legacy managed planner)
         public static bool GfUpdown = true;     // crowded -> up/down only; free look through side swings
         public static bool GfNofeint = false;   // group feints allowed, capped at MaxGroupFeints (2) per swing
         public static bool GfGap = true;        // post-swing think gap + in-reach/in-front attack starts

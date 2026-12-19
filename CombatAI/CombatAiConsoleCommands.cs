@@ -813,7 +813,7 @@ namespace CombatAI
         public static string Status(List<string> args)
         {
             return $"CombatAI override_enabled={CombatAiState.OverrideEnabled} attackloop={CombatAiState.ContinuousAttackMode} " +
-                   $"perfectblock={CombatAiState.PerfectBlockMode} defense={CombatAiState.DefenseOnly} duel={CombatAiState.DuelMode} group={CombatAiState.GroupFightMode} chargetarget={CombatAiState.ManagedChargeTargets} fixedtargetmanaged={CombatAiState.FixedTargetManaged} godmode={CombatAiState.GodMode} dodge={CombatAiState.DodgeEnabled} evade={CombatAiState.EvadeMode} angledodge={CombatAiState.AngleDodgeMode} " +
+                   $"perfectblock={CombatAiState.PerfectBlockMode} defense={CombatAiState.DefenseOnly} duel={CombatAiState.DuelMode} group={CombatAiState.GroupFightMode} chargetarget={CombatAiState.ManagedChargeTargets} fixedtargetmanaged={CombatAiState.FixedTargetManaged} suggest={CombatAiState.ManagedSuggestCommit} godmode={CombatAiState.GodMode} dodge={CombatAiState.DodgeEnabled} evade={CombatAiState.EvadeMode} angledodge={CombatAiState.AngleDodgeMode} " +
                    $"posture={PlayerPosture.Value:F0}/{PlayerPosture.Max:F0} " +
                    $"gaitfix={CombatAiState.GaitFix} locowin={CombatAiState.NativeLocoWindows} speedlog={CombatAiState.SpeedLogMode} " +
                    $"sparbrain={CombatAiState.SparBrain} sparrig={CombatAiState.SparRig} sparinit={CombatAiState.SparDuelInitiative} script={CombatAiTune.ScriptOn} favor={FightScript.Favor:F2} " +
@@ -1046,6 +1046,35 @@ namespace CombatAI
             else
                 r = "nativemarch: rejected. Usage: combatai.nativemarch [on|off]";
             CombatAiLog.Log("[CONSOLE] combatai.nativemarch " + string.Join(" ", args.ToArray()) + " -> " + r);
+            return r;
+        }
+
+        // combatai.suggest [on|off] -- research-30 suggestion -> commitment
+        // target layer: agents commit from their suggestion list with the
+        // reused rules + centralized arbitration + the temporary quick switch.
+        // Off = the legacy managed planner. Default on.
+        [CommandLineFunctionality.CommandLineArgumentFunction("suggest", "combatai")]
+        public static string SuggestCmd(List<string> args)
+        {
+            string a = args.Count > 0 ? args[0].Trim().ToLowerInvariant() : "";
+            string r;
+            if (a == "on")
+            {
+                CombatAiState.ManagedSuggestCommit = true;
+                r = "suggest: ON -- suggestion->commitment target layer (commit + arbitration + temp quick switch).";
+            }
+            else if (a == "off")
+            {
+                CombatAiState.ManagedSuggestCommit = false;
+                r = "suggest: OFF -- legacy managed planner.";
+            }
+            else if (a == "" || a == "status")
+            {
+                r = $"suggest is {(CombatAiState.ManagedSuggestCommit ? "ON" : "OFF")}. Usage: combatai.suggest [on|off]";
+            }
+            else
+                r = "suggest: rejected. Usage: combatai.suggest [on|off]";
+            CombatAiLog.Log("[CONSOLE] combatai.suggest " + string.Join(" ", args.ToArray()) + " -> " + r);
             return r;
         }
 

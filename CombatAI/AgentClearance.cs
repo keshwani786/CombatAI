@@ -57,6 +57,8 @@ namespace CombatAI
 
         public readonly float[] Ring = new float[8];
         public readonly StuckWatch Watch = new StuckWatch();
+        private int _ringProbes;
+        public bool RingReady => _ringProbes >= 8;
 
         // Session 63 outputs: mission-boundary anchor (BoundaryDist ==
         // float.MaxValue / BoundaryAwayDir == Zero when unknown).
@@ -125,6 +127,7 @@ namespace CombatAI
                 int k = _ringNext;
                 _ringNext = (_ringNext + 1) % 8;
                 Ring[k] = ProbeDir(a, ClearanceMath.RingDir(k));
+                _ringProbes++;
             }
         }
 
@@ -145,6 +148,33 @@ namespace CombatAI
             if (_dead)
                 return ProbeDist;
             return ClampBoundary(a, dir, ProbeCached(a, dir, now));
+        }
+
+        // research/30 spatial awareness: UNBOUNDED straight-line fit probe to a
+        // goal point. FindLongestDirectMoveToPosition returns the furthest point
+        // the agent can move straight toward the goal; the returned distance is
+        // how far the straight line runs before an obstacle (the goal itself
+        // when clear). The directional WallFree probe is capped at ProbeDist
+        // (1.5 m) and cannot tell whether a goal 2.5 m away is behind a wall.
+        public float StraightReach(Agent a, Vec2 goal)
+        {
+            if (_dead)
+                return (goal - a.Position.AsVec2).Length;
+            try
+            {
+                Vec2 pos = a.Position.AsVec2;
+                Vec2 reached = a.FindLongestDirectMoveToPosition(goal, true, true, out bool _);
+                Vec2 delta = reached - pos;
+                float l = delta.Length;
+                if (float.IsNaN(l) || float.IsInfinity(l))
+                    return (goal - pos).Length;
+                return l;
+            }
+            catch (Exception)
+            {
+                _dead = true;
+                return (goal - a.Position.AsVec2).Length;
+            }
         }
 
         private float ProbeCached(Agent a, Vec2 dir, float now)

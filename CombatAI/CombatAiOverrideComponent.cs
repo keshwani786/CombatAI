@@ -7529,6 +7529,10 @@ namespace CombatAI
                     // face-the-target always (user spec: no median look).
                     if (_steerGroup && _gfLookValid && !managedScopeSteer)
                         stDir = _gfLookDir;
+                    // research/30 facing policy: during the advance the agent
+                    // faces the group forward; combat faces the target.
+                    if (managedScopeSteer && _nmFacingDir.LengthSquared > 0.0001f)
+                        stDir = _nmFacingDir;
                 }
                 if (stDir.LengthSquared > 0.0001f)
                 {
