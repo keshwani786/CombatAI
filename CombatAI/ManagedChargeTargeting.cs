@@ -745,6 +745,15 @@ namespace CombatAI
                     id =>
                     {
                         if (!snapshots.TryGetValue(id, out ActorSnapshot member) || member.Agent == null) return -1;
+                        // FULL-BYPASS: "already satisfied" means the MATRIX already
+                        // holds the joint target. The engine slot carries native's
+                        // parallel noise picks and says nothing about managed
+                        // ownership -- reading it here counted every already-correct
+                        // member as missing and dropped the whole joint group
+                        // (skipped:group-incomplete), which strangled coordinated
+                        // exchanges. Matrix first, engine slot only as the legacy
+                        // fallback for agents with no managed assignment.
+                        if (_owned.TryGetValue(member.Agent, out Agent ownedNow) && ownedNow != null) return ownedNow.Index;
                         try
                         {
                             Agent engine = member.Agent.GetTargetAgent();
@@ -1763,8 +1772,13 @@ namespace CombatAI
                 }
                 else
                 {
+                    // FULL-BYPASS: does the exchange partner still hold its half of
+                    // the swap? The matrix is authoritative -- the native slot is
+                    // parallel noise and misread here dropped one-sided swap writes
+                    // whose counterpart was already correctly in place.
                     Agent counterpartCurrent = null;
-                    try { counterpartCurrent = counterpart.Agent.GetTargetAgent(); } catch (Exception) { }
+                    if (!_owned.TryGetValue(counterpart.Agent, out counterpartCurrent) || counterpartCurrent == null)
+                        try { counterpartCurrent = counterpart.Agent.GetTargetAgent(); } catch (Exception) { }
                     if (counterpartCurrent != first.Snapshot.Current)
                     {
                         first.PairKey = -1;
@@ -1886,21 +1900,37 @@ namespace CombatAI
                         $"targetValid={(IsTargetValid(publication.Snapshot.Agent, publication.Target, mission, arena) ? 1 : 0)})");
             }
 
-            _releaseBuffer.Clear();
-            foreach (KeyValuePair<Agent, Agent> pair in _owned)
+            // FULL-BYPASS: this confirmation loop is native-write-war machinery --
+            // it confirms the engine staging funnel actually committed our write,
+            // releasing ownership when the commit never landed. In full bypass the
+            // matrix write IS the assignment (same-pass atomic, nothing external
+            // to confirm), and the engine slot carries native's own parallel noise
+            // picks, which virtually never match the matrix. Left active here it
+            // released EVERY stable assignment ~1s after its last real write (the
+            // redundant-republish skip stopped refreshing _issuedAt), producing a
+            // release->replan sawtooth: ownership flicker in MatrixAttackersOn,
+            // melee-stickiness bypassed on the re-plan, and constant
+            // "assigned target=" rewrite spam. Ownership ends when the planner
+            // says so (invalid target / out of scope / death), never because the
+            // parallel native system picked something else.
+            if (NativeWritesEnabled)
             {
-                Agent actor = pair.Key;
-                Agent wanted = pair.Value;
-                if (actor == null || wanted == null || actor.Mission != mission) continue;
-                Agent effective = null;
-                try { effective = actor.GetTargetAgent(); } catch (Exception) { }
-                if (effective == wanted) continue;
-                if (_issuedAt.TryGetValue(actor, out float issued) && now - issued <= ConfirmTimeoutSeconds) continue;
-                ConfirmLog($"[MCHARGE] release-mismatch agent=#{actor.Index} owned=#{wanted.Index} engine=#{(effective != null ? effective.Index : -1)}");
-                _releaseBuffer.Add(actor);
+                _releaseBuffer.Clear();
+                foreach (KeyValuePair<Agent, Agent> pair in _owned)
+                {
+                    Agent actor = pair.Key;
+                    Agent wanted = pair.Value;
+                    if (actor == null || wanted == null || actor.Mission != mission) continue;
+                    Agent effective = null;
+                    try { effective = actor.GetTargetAgent(); } catch (Exception) { }
+                    if (effective == wanted) continue;
+                    if (_issuedAt.TryGetValue(actor, out float issued) && now - issued <= ConfirmTimeoutSeconds) continue;
+                    ConfirmLog($"[MCHARGE] release-mismatch agent=#{actor.Index} owned=#{wanted.Index} engine=#{(effective != null ? effective.Index : -1)}");
+                    _releaseBuffer.Add(actor);
+                }
+                foreach (Agent actor in _releaseBuffer)
+                    ReleaseOwned(actor);
             }
-            foreach (Agent actor in _releaseBuffer)
-                ReleaseOwned(actor);
         }
 
         private bool ValidatePublication(Publication publication, Mission mission, bool arena, bool field,
