@@ -257,16 +257,18 @@ namespace CombatAI
                 {
                     if (Claims(externalClaims, c.Id) != 0) continue;
                     if (f.BackLine && c.Flank && c.Distance > 3f) continue;
-                    bool incoming = c.Incoming && c.Distance <= MutualPairMeters;
+                    // ai142 (bug 3): incoming = the enemy's committed matrix
+                    // target is me -- no distance gate (the 15 m gate made the
+                    // tier toggle as the pair moved around 15 m).
+                    bool incoming = c.Incoming;
                     bool help = c.PressuredAlly >= 0 && pressuredFor != null
                         && pressuredFor.TryGetValue(c.PressuredAlly, out float ps) && ps >= HelpSeconds
                         && c.Distance <= HelpMeters;
                     bool free = Claims(currentClaims, c.Id) == 0;
                     // ai141 log analysis: TARGET CHURN -- the incumbent must be
                     // sticky in the approach too. Incumbent = tier 2 (same as a
-                    // free candidate) with a small margin, UNLESS it is a pile
-                    // (2+ claims): a piled incumbent drops to tier 1 so a free
-                    // enemy beats it (the free-first rule).
+                    // free candidate), UNLESS it is a pile (2+ claims): a piled
+                    // incumbent drops to tier 1 so a free enemy beats it.
                     bool incumbent = c.Id == f.Current;
                     bool incumbentPiled = incumbent && Claims(currentClaims, c.Id) >= 2;
                     int pri;
@@ -277,9 +279,15 @@ namespace CombatAI
                     else pri = 0;
                     float grade = c.Grade * (c.Flank ? FlankFormationPenalty : 1f);
                     if (loneEnemies != null && loneEnemies.Contains(c.Id)) grade += LoneBonus;
-                    if (incumbent && !incumbentPiled) grade += 0.25f;   // stickiness margin vs a free candidate
+                    float score = pri * 10f + grade;
+                    // ai142: IN-TIER STICKINESS -- the incumbent must win within
+                    // its own tier. In the 20v20 the help tier had several
+                    // candidates and the agent bounced between them every pass
+                    // (the 0.25 grade margin was too small). +5 stays below the
+                    // 10-point tier gap, so a higher tier still wins.
+                    if (incumbent && !incumbentPiled) score += 5f;
                     rankedIds[i].Add(c.Id);
-                    rankedScore[i].Add(pri * 10f + grade);
+                    rankedScore[i].Add(score);
                     rankedPri[i].Add(pri);
                 }
                 // insertion sort descending by score (lists are tiny)
@@ -366,6 +374,20 @@ namespace CombatAI
                     // answered even if others are on it -- the one defined
                     // exception to the attacker cap). Nothing shareable -> hold.
                     int shareId = -1, sharePri = 0, shareClaims = 0;
+                    // ai142: the share fallback must prefer the incumbent if it
+                    // is shareable -- otherwise the agent bounced between share
+                    // candidates every pass as their grades fluctuated.
+                    for (int k = 0; k < rankedIds[i].Count; k++)
+                    {
+                        if (rankedIds[i][k] != f.Current) continue;
+                        int cntI = claimed.TryGetValue(f.Current, out int cci) ? cci : 0;
+                        if (cntI <= 1 || rankedPri[i][k] >= 4)
+                        {
+                            shareId = f.Current; sharePri = rankedPri[i][k]; shareClaims = cntI;
+                        }
+                        break;
+                    }
+                    if (shareId < 0)
                     for (int k = 0; k < rankedIds[i].Count; k++)
                     {
                         int id = rankedIds[i][k];
@@ -387,7 +409,7 @@ namespace CombatAI
                     {
                         int bestId = rankedIds[i][0];
                         int claimsOnBest = claimed.TryGetValue(bestId, out int bc) ? bc : 0;
-                        picks[i] = -1;
+                        picks[i] = -2;   // sentinel: explicit hold/support (publisher honors it)
                         whyOf[i] = $"hold:support(no-free,best=#{bestId},claims={claimsOnBest})";
                         Log($"[HOLD] #{f.Id} no shareable suggestion (best=#{bestId} claims={claimsOnBest}) -> hold/support");
                         continue;

@@ -773,9 +773,9 @@ namespace CombatAI
 
             GPairLog();
 
-            Agent.MovementControlFlag fsm = CombatLive(_gfPair)
-                ? ComputeDuelFlag(dt)
-                : Agent.MovementControlFlag.None;
+            // ai142 (bug 8): a targetless agent (hold/support) must still defend
+            // -- the FSM runs with the nearest enemy as its fallback target.
+            Agent.MovementControlFlag fsm = ComputeDuelFlag(dt);
             // The duel dodge owns the body: flags-only, no locomotion input
             // fighting the sidestep. The group input channel kept pushing
             // toward the pair through the dodge, which ate the displacement
@@ -1410,8 +1410,11 @@ namespace CombatAI
             if (_nmDartVictim != victim.Index)
             {
                 _nmDartVictim = victim.Index;
-                _nmDarting = false;
-                _nmNextDartAt = _brainClock + NmDartWait();
+                // ai142 (bug 6): a victim change (commit switch / temp switch)
+                // starts the dart immediately -- the 0.8-2.0 s band wait ate most
+                // of the 2.5 s temp window (91% of temp switches expired).
+                _nmDarting = true;
+                _nmDartAt = _brainClock;
             }
             bool inSwing = _duelState != DuelState.Approach;
             if (!_nmDarting)
@@ -1582,6 +1585,7 @@ namespace CombatAI
             // team centroid (all live same-team humans)
             Vec2 sum = Vec2.Zero;
             int teamN = 0;
+            _nmLineBuf.Clear();
             foreach (Agent a in m.Agents)
             {
                 if (a == null || !CombatLive(a) || !a.IsHuman || Agent.IsEnemyOf(a)) continue;
@@ -1591,18 +1595,28 @@ namespace CombatAI
             }
             if (teamN == 0) return;
             Vec2 centre = new Vec2(sum.x / teamN, sum.y / teamN);
-            float myS = Vec2.DotProduct(new Vec2(pos.x - centre.x, pos.y - centre.y), lat);
+            // ai142 (bug 7): rank = position in ONE sorted list (s, index) -- the
+            // old per-agent 0.05 m tolerance comparison was not transitive and
+            // could give two agents the same rank.
+            foreach (Agent a in m.Agents)
+            {
+                if (a == null || !CombatLive(a) || !a.IsHuman || Agent.IsEnemyOf(a)) continue;
+                if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
+                float s = Vec2.DotProduct(new Vec2(a.Position.AsVec2.x - centre.x, a.Position.AsVec2.y - centre.y), lat);
+                _nmLineBuf.Add((s, a.Index));
+            }
+            _nmLineBuf.Sort((x, y) => x.s != y.s ? x.s.CompareTo(y.s) : x.id.CompareTo(y.id));
+            int rank = 0;
+            float myS = 0f;
+            for (int li = 0; li < _nmLineBuf.Count; li++)
+                if (_nmLineBuf[li].id == Agent.Index) { rank = li; myS = _nmLineBuf[li].s; break; }
 
             float depthSum = 0f, latPush = 0f;
             int n = 0;
-            int rank = 0;
             foreach (Agent a in m.Agents)
             {
                 if (a == null || a == Agent || !CombatLive(a) || !a.IsHuman || Agent.IsEnemyOf(a)) continue;
                 if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
-                float s = Vec2.DotProduct(new Vec2(a.Position.AsVec2.x - centre.x, a.Position.AsVec2.y - centre.y), lat);
-                // order-preserving rank along the line (ties by index, stable)
-                if (s < myS - 0.05f || (MathF.Abs(s - myS) <= 0.05f && a.Index < Agent.Index)) rank++;
                 Vec2 d = new Vec2(a.Position.AsVec2.x - pos.x, a.Position.AsVec2.y - pos.y);
                 float dist = d.Length;
                 if (dist > NmCohesionRange || dist < 0.01f) continue;
@@ -1655,6 +1669,8 @@ namespace CombatAI
         // research/30 §13: a fighter behind the team centroid along the group
         // forward is in the back rank (Support / backline behaviour).
         private bool _nmBacklineLatched;
+        private readonly System.Collections.Generic.List<(float s, int id)> _nmLineBuf =
+            new System.Collections.Generic.List<(float, int)>(32);
 
         private bool NmIsBackline(Vec2 fwd)
         {

@@ -1751,9 +1751,13 @@ namespace CombatAI
             float kickDistPre = kickThreat == target
                 ? flatDist
                 : (kickThreat.Position.AsVec2 - Agent.Position.AsVec2).Length;
+            // ai142 (bug 11): in managed group fights only the PLAYER's kick is
+            // dodged -- an AI target's kick was still triggering the evade.
+            bool managedKickOnly = ManagedChargeTargeting.ManagedScope(Agent.Mission);
             if (kickEdge && CombatAiState.DodgeEnabled
                 && ownStage != Agent.ActionStage.AttackRelease
                 && kickDistPre <= KickEvadeRange && KickAimedAtUs(kickThreat)
+                && (!managedKickOnly || (kickThreat != null && kickThreat.IsMainAgent))
                 && TryStartKickDodge(kickThreat))
             {
                 if (kickThreat.IsMainAgent)
@@ -2354,8 +2358,13 @@ namespace CombatAI
                         // invisible again.
 
                         NativeStrikeProbe.StrikeRead sr = NativeStrikeProbe.Read(Agent);
-
-                        bool gateOpen = CombatAiState.GfStrike && NativeStrikeProbe.TargetStrikable(Agent);
+                        // ai142 (bug 10): the probe evaluates the NATIVE target --
+                        // in full bypass that is noise. Trust it only when the
+                        // native slot agrees with the managed target.
+                        bool nativeOnTarget = false;
+                        try { nativeOnTarget = ReferenceEquals(Agent.GetTargetAgent(), target); }
+                        catch (Exception) { }
+                        bool gateOpen = CombatAiState.GfStrike && nativeOnTarget && NativeStrikeProbe.TargetStrikable(Agent);
 
                         if (CombatAiState.GroupFightMode && _brainClock - _gfGateDiagAt >= 2f
 

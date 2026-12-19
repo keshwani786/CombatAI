@@ -1409,8 +1409,12 @@ namespace CombatAI
             Vec2 offset = current != null && samples.TryGetValue(current, out AgentSample incumbentSample)
                 ? incumbentSample.Position.AsVec2 - actorSample.Position.AsVec2 : Vec2.Zero;
 
+            // ai142 (bug 3): mutual engagement has NO distance gate. The 15 m
+            // gate made the mutual lock flip on/off while the pair hovered
+            // around 15 m, and the agent oscillated between its mutual partner
+            // and a free enemy (#159 <-> #158/#161 in the 2v2 log).
             bool currentIncoming = current != null && targets.TryGetValue(current, out Agent currentTarget)
-                && ReferenceEquals(currentTarget, actor) && offset.LengthSquared <= MutualPairMeters * MutualPairMeters;
+                && ReferenceEquals(currentTarget, actor);
             // The player has no readable target slot, so a fighter engaged with
             // the player NEVER showed as mutual (ai138: tgtTgt=#-1 on every
             // player row) and missed the mutual-engagement protection. Apply the
@@ -1711,6 +1715,15 @@ namespace CombatAI
                     if (wants) Pub($"#{actor.Index} want=#{desiredId} cur=#{wantCur} skipped:pending-write");
                     continue;
                 }
+                if (desiredId == -2)
+                {
+                    // ai142 (bug 1): the commitment layer said HOLD/SUPPORT --
+                    // honor it. The old path kept the incumbent, so a pile the
+                    // planner decided to break never actually dissolved.
+                    if (_owned.ContainsKey(actor)) { ReleaseOwned(actor); _released++; }
+                    Pub($"#{actor.Index} hold -> released-ownership");
+                    continue;
+                }
                 if (desiredId < 0)
                 {
                     // Releasing ownership here would switch native auto-targeting back
@@ -1737,7 +1750,11 @@ namespace CombatAI
                 Agent engineCurrent = null;
                 try { engineCurrent = actor.GetTargetAgent(); } catch (Exception) { }
                 bool alreadyOwned = _owned.TryGetValue(actor, out Agent ownedTarget);
-                if (engineCurrent == desired)
+                // ai142 (bug 2): adoption of a matching native pick is
+                // native-write-war machinery. In full bypass the native slot is
+                // parallel noise and must never decide the matrix; the normal
+                // write path below handles it.
+                if (engineCurrent == desired && NativeWritesEnabled)
                 {
                     // Adopt a valid native pick without a redundant mailbox write.
                     if (!alreadyOwned)
