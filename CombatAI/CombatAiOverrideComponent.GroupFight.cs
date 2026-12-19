@@ -1454,10 +1454,18 @@ namespace CombatAI
                 float bestScore = float.MinValue;
                 for (int ci = -2; ci <= 2; ci++)
                 {
-                    Vec2 o = RotDir(_nmOrbit, ang + ci * 0.392699f);   // +-22.5 deg steps
+                    float offset = ci * 0.392699f;   // +-22.5 deg steps
+                    // review 3: keep the candidate rotation inside the native
+                    // +-45 deg re-roll range and penalise deviation from the
+                    // intended random angle -- unobstructed space picks the
+                    // pure random angle (no systematic rotational bias).
+                    float rotation = ang + offset;
+                    if (rotation > NmOrbitMaxRot) rotation = NmOrbitMaxRot;
+                    if (rotation < -NmOrbitMaxRot) rotation = -NmOrbitMaxRot;
+                    Vec2 o = RotDir(_nmOrbit, rotation);
                     Vec2 g = new Vec2(vPos.x + vVel.x * NmLeadClose - o.x * standoff,
                                       vPos.y + vVel.y * NmLeadClose - o.y * standoff);
-                    float sc = NmOrbitScore(g, pos);
+                    float sc = NmOrbitScore(g, pos) - MathF.Abs(offset) * 0.1f;
                     if (sc > bestScore) { bestScore = sc; bestOrbit = o; }
                 }
                 _nmOrbit = bestOrbit;
@@ -1734,8 +1742,45 @@ namespace CombatAI
                     float d2 = dx * dx + dy * dy;
                     if (d2 < 0.81f) score -= (0.81f - d2);   // teammate on the goal point
                 }
+                // review 3: soft penalty when the path to the goal crosses an
+                // active fighting pair's corridor (enemy + nearest ally within
+                // 1.8 m, pair midpoint near the segment) -- don't step through
+                // someone else's fight.
+                foreach (Agent e in m.Agents)
+                {
+                    if (e == null || !CombatLive(e) || !e.IsHuman || !Agent.IsEnemyOf(e)) continue;
+                    if (arena && !CombatAiState.ArenaRoster.Contains(e.Index)) continue;
+                    float ex = e.Position.AsVec2.x - pos.x, ey = e.Position.AsVec2.y - pos.y;
+                    if (ex * ex + ey * ey > 36f) continue;   // only fights near me
+                    Agent mate = null;
+                    float bestD2 = 3.24f;   // 1.8 m
+                    foreach (Agent a in m.Agents)
+                    {
+                        if (a == null || a == Agent || !CombatLive(a) || !a.IsHuman || Agent.IsEnemyOf(a)) continue;
+                        if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
+                        float dx = a.Position.AsVec2.x - e.Position.AsVec2.x, dy = a.Position.AsVec2.y - e.Position.AsVec2.y;
+                        float d2 = dx * dx + dy * dy;
+                        if (d2 < bestD2) { bestD2 = d2; mate = a; }
+                    }
+                    if (mate == null) continue;
+                    Vec2 mid = new Vec2((e.Position.AsVec2.x + mate.Position.AsVec2.x) * 0.5f,
+                                        (e.Position.AsVec2.y + mate.Position.AsVec2.y) * 0.5f);
+                    if (NmSegmentNear(pos, goal, mid, 0.9f)) score -= 0.6f;
+                }
             }
             return score;
+        }
+
+        // Point-to-segment distance test (corridor penalty helper).
+        private static bool NmSegmentNear(Vec2 a, Vec2 b, Vec2 p, float radius)
+        {
+            float abx = b.x - a.x, aby = b.y - a.y;
+            float apx = p.x - a.x, apy = p.y - a.y;
+            float len2 = abx * abx + aby * aby;
+            float t = len2 > 0.0001f ? (apx * abx + apy * aby) / len2 : 0f;
+            if (t < 0f) t = 0f; else if (t > 1f) t = 1f;
+            float cx = a.x + abx * t - p.x, cy = a.y + aby * t - p.y;
+            return cx * cx + cy * cy <= radius * radius;
         }
 
         // research/30 spatial awareness: "do not fight against a wall" -- a push

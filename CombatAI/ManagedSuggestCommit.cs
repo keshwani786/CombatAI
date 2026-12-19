@@ -189,6 +189,7 @@ namespace CombatAI
                             if (c.Distance > TempCandidateMeters) continue;
                             if (f.BackLine && c.Flank && c.Distance > 3f) continue;
                             if (Claims(externalClaims, c.Id) != 0) continue;
+                            if (Claims(currentClaims, c.Id) >= 2) continue;   // review 3: no temp pile-on
                             bool free = Claims(currentClaims, c.Id) == 0;
                             float sc = c.Grade * (free ? 1.6f : 0.5f) * (c.Flank ? FlankFormationPenalty : 1f);
                             if (sc > bestScore) { bestScore = sc; best = c.Id; }
@@ -313,13 +314,30 @@ namespace CombatAI
                 Fighter f = fighters[i];
                 int chosen = -1, chosenPri = 0;
                 bool shared = false;
+                // review 3: iterate in tier order (ranked list is score-sorted,
+                // priority first) -- an INCOMING enemy (priority 4) outranks an
+                // unclaimed free enemy, HELP (3) may join up to a 2v1, and the
+                // free/grade tiers only take unclaimed targets.
                 for (int k = 0; k < rankedIds[i].Count; k++)
                 {
                     int id = rankedIds[i][k];
-                    if (claimed.ContainsKey(id)) continue;
-                    chosen = id;
-                    chosenPri = rankedPri[i][k];
-                    break;
+                    int pri = rankedPri[i][k];
+                    int cnt = claimed.TryGetValue(id, out int c0) ? c0 : 0;
+                    if (pri >= 4)
+                    {
+                        chosen = id; chosenPri = pri; shared = cnt > 0;
+                        break;
+                    }
+                    if (pri >= 3)
+                    {
+                        if (cnt < 2) { chosen = id; chosenPri = pri; shared = cnt > 0; break; }
+                        continue;
+                    }
+                    if (cnt == 0)
+                    {
+                        chosen = id; chosenPri = pri;
+                        break;
+                    }
                 }
                 if (chosen < 0)
                 {
