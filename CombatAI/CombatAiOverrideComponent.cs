@@ -1423,7 +1423,7 @@ namespace CombatAI
         // plus an always-on reactive-defense check that rolls once per player
         // swing: harder to block while we're mid-move (the counter window).
         // =====================================================================
-        private Agent.MovementControlFlag ComputeDuelFlag(float dt)
+        private Agent.MovementControlFlag ComputeDuelFlag(float dt, bool advanceClock = true)
         {
             _lastOp = "duel:enter";
             // Defense-only test mode: stay in approach, use the full defensive
@@ -1608,7 +1608,7 @@ namespace CombatAI
             // releasing it was the crash vector. Flag-level feints only.
 
             _duelTimer += dt;
-            _brainClock += dt;
+            if (advanceClock) _brainClock += dt;
             if (_vulnerableTimer > 0f)
                 _vulnerableTimer -= dt;
             if (_defendTargetHold > 0f)
@@ -1768,7 +1768,7 @@ namespace CombatAI
             // DEFENSE BRAIN (Session 47): S1 hold-reaction + S2 feint-read run
             // every frame vs the player; they raise early guards through the
             // existing committed-block machinery below, or start a counter.
-            if (BrainVs(target) && !CombatAiState.EvadeMode
+            if (BrainVs(target) && !CombatAiState.EvadeMode && ManagedAttackCommitted(target)
                 && BrainTick(target, dt, pStage, ownStage, flatDist))
                 return _attackDir;
             // Spar defender with the lock on the AI attacker: consume feint
@@ -2325,6 +2325,8 @@ namespace CombatAI
             switch (_duelState)
             {
                 case DuelState.Approach:
+                    if (!ManagedAttackCommitted(target))
+                        return Agent.MovementControlFlag.None;
                     // Session 34: kick evasion means a head-on press is no
                     // longer suicide -- _approachGait is mostly straight
                     // Forward now (max pressure), sometimes diagonal,
@@ -2445,12 +2447,7 @@ namespace CombatAI
                     // caution (the player-chain gates in MayInitiate already
                     // keep us from swinging into a windup) -- it made the AI
                     // passive for no reason the player could see.
-                    float effThink = _recoverBoost > 0f ? _thinkDelay * 0.3f
-                        : target.IsMainAgent
-                            ? (CombatAiState.BrainInitiative
-                                ? _thinkDelay * (0.75f + 0.5f * MathF.Max(0f, _caution))
-                                : _thinkDelay * (2.0f - 1.5f * PlayerCombatModel.Expectation))
-                        : _thinkDelay;
+                    float effThink = ThinkDelayVs(target);
                     if (_duelTimer >= effThink && MayInitiate(target, false))
                     {
                         if (!GroupCanStartAttack(target))
@@ -2802,6 +2799,8 @@ namespace CombatAI
 
         private void StartDuelAttack(DuelAttackKind kind)
         {
+            if (!ManagedAttackCommitted(_duelTarget))
+                return;
             // Defense-only test mode: never transition into an attack.
             if (CombatAiState.DefenseOnly)
                 return;
@@ -3545,6 +3544,8 @@ namespace CombatAI
         private bool GroupCanStartAttack(Agent target)
         {
             _gfDefBlocked = false;
+            if (!ManagedAttackCommitted(target))
+                return false;
             if (!GroupGap)
                 return true;
             if (!CombatLive(target))

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using TaleWorlds.MountAndBlade;
 using static CombatAI.ManagedChargeTargetPlanner;
 
 namespace CombatAI
@@ -17,7 +16,7 @@ namespace CombatAI
     // here as a per-agent state machine.
     //
     // Rule tiers per free fighter (research/30 §2):
-    //   mutual   -- enemy targets me -> I keep/target him (fixed)
+    //   engaged  -- physical combat, with enter/exit hysteresis (fixed)
     //   held     -- attack stage / pending write (fixed)
     //   hold     -- recent write hold (fixed)
     //   sticky   -- melee contact (fixed unless exposed)
@@ -35,21 +34,38 @@ namespace CombatAI
         private const float HelpSeconds = 5f;            // sustained-pressure threshold
         private const float FlankFormationPenalty = 0.8f;
         private const float LoneBonus = 0.15f;
+        private const float SwitchConfirmSeconds = 0.9f;
         private const int MaxLogs = 900;
+
+        internal sealed class CombatContext
+        {
+            public Func<int, bool> IsLive, HoldsBlock;
+            public Func<int, int, bool> CanAttack;
+            public Action<string> Log;
+        }
 
         private struct TempState
         {
             public int TempTarget, Primary;
             public float Until, Started;
+            public bool Returning;
+            public string EndReason;
         }
         private static readonly Dictionary<int, TempState> _temp = new Dictionary<int, TempState>();
         private static readonly Dictionary<int, float> _tempCooldown = new Dictionary<int, float>();
+        private static readonly Dictionary<int, int> _engaged = new Dictionary<int, int>();
+        private static readonly Dictionary<int, (int Target, float Since)> _switchIntent =
+            new Dictionary<int, (int, float)>();
+        private static Action<string> _logger;
         private static int _logCount;
 
         internal static void Reset()
         {
             _temp.Clear();
             _tempCooldown.Clear();
+            _engaged.Clear();
+            _switchIntent.Clear();
+            _logger = null;
             _logCount = 0;
         }
 
@@ -57,35 +73,79 @@ namespace CombatAI
         {
             if (_logCount >= MaxLogs) return;
             _logCount++;
-            CombatAiLog.Log(line);
+            _logger?.Invoke(line);
         }
 
-        private static bool TargetHoldsBlock(Agent a)
+        internal static void Forget(int id)
         {
-            if (a == null) return false;
-            try
+            _temp.Remove(id);
+            _tempCooldown.Remove(id);
+            _engaged.Remove(id);
+            _switchIntent.Remove(id);
+        }
+
+        internal static bool IsTemporaryTarget(int actor, int target)
+            => _temp.TryGetValue(actor, out TempState state) && !state.Returning
+                && state.Started >= 0f && state.TempTarget == target;
+
+        // A proposal is not a combat commitment until the matrix accepts it.
+        internal static void ConfirmPublished(int actor, int actual, float now)
+        {
+            if (!_temp.TryGetValue(actor, out TempState state)) return;
+            if (state.Returning)
             {
-                Agent.ActionStage st = a.GetCurrentActionStage(1);
-                return st == Agent.ActionStage.Defend || st == Agent.ActionStage.DefendParry;
+                if (actual != state.Primary) return;
+                _temp.Remove(actor);
+                _tempCooldown[actor] = now + (state.EndReason == "hit" ? TempCooldownSeconds : TempCooldownSeconds * 1.5f);
+                Log($"[TEMP-END] #{actor} -> #{actual} reason={state.EndReason}");
             }
-            catch (Exception) { return false; }
+            else if (state.Started < 0f)
+            {
+                if (actual != state.TempTarget)
+                {
+                    _temp.Remove(actor);
+                    _tempCooldown[actor] = now + 1f;
+                    Log($"[TEMP-CANCEL] #{actor} temp=#{state.TempTarget} reason=not-published");
+                    return;
+                }
+                state.Started = now;
+                state.Until = now + TempWindowSeconds;
+                _temp[actor] = state;
+                Log($"[TEMP] #{actor} primary=#{state.Primary} temp=#{actual} reason=attack-opportunity until={TempWindowSeconds:F1}s");
+            }
         }
 
-        private static bool AgentLive(Dictionary<int, Agent> byId, int id)
+        private static float EngagementEnter(Fighter f) => Math.Max(MeleeStickMeters, f.Reach * 2f);
+
+        private static bool CombatEngaged(Fighter f, Candidate[] options)
         {
-            if (byId == null || !byId.TryGetValue(id, out Agent a) || a == null) return false;
-            try { return a.IsActive() && a.Health > 0f; }
-            catch (Exception) { return false; }
+            bool wasEngaged = _engaged.TryGetValue(f.Id, out int previous) && previous == f.Current;
+            bool engaged = f.Current >= 0 && !f.CurrentBlocked && TryOption(options, f.Current, out Candidate current)
+                && current.Distance <= EngagementEnter(f) + (wasEngaged ? 1f : 0f)
+                && (wasEngaged || f.CurrentIncoming || current.Incoming || current.RecentHit || f.CurrentInMeleeFront);
+            if (engaged) _engaged[f.Id] = f.Current;
+            else _engaged.Remove(f.Id);
+            return engaged;
         }
+
+        private static bool IncomingThreat(Fighter f, Candidate c)
+            => c.Incoming && c.Distance <= EngagementEnter(f)
+                + (_engaged.TryGetValue(f.Id, out int id) && id == c.Id ? 1f : 0f);
 
         internal static int[] Commit(Fighter[] fighters, Dictionary<int, int> externalClaims,
             Dictionary<int, float> pressuredFor, HashSet<int> loneEnemies, float now,
-            Dictionary<int, Agent> agentById, Func<int, int, float, bool> struckSince)
+            CombatContext combat, Func<int, int, float, bool> struckSince)
         {
+            _logger = combat?.Log;
             int n = fighters.Length;
             int[] picks = new int[n];
             Candidate[][] options = new Candidate[n][];
-            for (int i = 0; i < n; i++) options[i] = SortedCopy(fighters[i].Options);
+            var reservedPrimary = new int[n];
+            for (int i = 0; i < n; i++)
+            {
+                options[i] = SortedCopy(fighters[i].Options);
+                reservedPrimary[i] = -1;
+            }
 
             // Teammate claims from the CURRENT matrix state: who is already
             // committed to whom -- the "free enemy" rule reads this.
@@ -99,7 +159,10 @@ namespace CombatAI
                 // its attacker reacts to someone else.
                 if (_temp.TryGetValue(fighters[i].Id, out TempState ts0)
                     && ts0.Primary >= 0 && ts0.Primary != fighters[i].Current)
+                {
                     AddClaim(currentClaims, ts0.Primary, +1);
+                    reservedPrimary[i] = ts0.Primary;
+                }
             }
 
             var fixedPick = new bool[n];
@@ -107,6 +170,20 @@ namespace CombatAI
             var rankedScore = new List<float>[n];
             var rankedPri = new List<int>[n];
             var whyOf = new string[n];
+            var engaged = new bool[n];
+            var keeper = new Dictionary<int, int>();
+            for (int i = 0; i < n; i++)
+            {
+                engaged[i] = CombatEngaged(fighters[i], options[i]);
+                Fighter f = fighters[i];
+                if (f.Current < 0 || f.CurrentBlocked || !TryOption(options[i], f.Current, out Candidate cur)) continue;
+                if (!keeper.TryGetValue(f.Current, out int old)
+                    || (engaged[i] && f.CurrentIncoming && !(engaged[old] && fighters[old].CurrentIncoming))
+                    || ((engaged[i] && f.CurrentIncoming) == (engaged[old] && fighters[old].CurrentIncoming)
+                        && (cur.Distance < DistanceTo(options[old], f.Current)
+                            || (cur.Distance == DistanceTo(options[old], f.Current) && f.Id < fighters[old].Id))))
+                    keeper[f.Current] = i;
+            }
 
             for (int i = 0; i < n; i++)
             {
@@ -133,25 +210,26 @@ namespace CombatAI
                         whyOf[i] = $"temp:held(#{f.Current})";
                         continue;
                     }
-                    bool expired = now >= ts.Until;
-                    bool hit = struckSince != null && struckSince(f.Id, ts.TempTarget, ts.Started);
-                    bool tempAlive = AgentLive(agentById, ts.TempTarget);
-                    if (expired || hit || !tempAlive)
+                    bool expired = ts.Started >= 0f && now >= ts.Until;
+                    bool hit = ts.Started >= 0f && struckSince != null && struckSince(f.Id, ts.TempTarget, ts.Started);
+                    bool tempAlive = combat?.IsLive?.Invoke(ts.TempTarget) == true;
+                    if (ts.Returning || expired || hit || !tempAlive)
                     {
-                        string reason = expired ? "expired" : hit ? "hit" : "invalid";
-                        _temp.Remove(f.Id);
-                        // ai141: a temp switch that never landed a hit costs a
-                        // longer cooldown than one that hit (91% expired in the log).
-                        _tempCooldown[f.Id] = now + (hit ? TempCooldownSeconds : TempCooldownSeconds * 1.5f);
+                        string reason = ts.Returning ? ts.EndReason : hit ? "hit" : expired ? "expired" : "invalid";
                         int primary = ts.Primary;
-                        if (primary >= 0 && primary != ts.TempTarget && AgentLive(agentById, primary))
+                        if (primary >= 0 && primary != ts.TempTarget && combat?.IsLive?.Invoke(primary) == true
+                            && TryOption(options[i], primary, out _))
                         {
+                            ts.Returning = true;
+                            ts.EndReason = reason;
+                            _temp[f.Id] = ts;
                             picks[i] = primary;
                             fixedPick[i] = true;
                             whyOf[i] = $"temp-end:return-primary(#{primary},{reason})";
-                            Log($"[TEMP-END] #{f.Id} -> #{primary} reason={reason}");
                             continue;
                         }
+                        _temp.Remove(f.Id);
+                        _tempCooldown[f.Id] = now + TempCooldownSeconds * 1.5f;
                         Log($"[TEMP-END] #{f.Id} primary=#{primary} reason={reason} -> normal rules");
                         // fall through to the normal commitment rules
                     }
@@ -175,10 +253,10 @@ namespace CombatAI
                 // --- temporary quick switch trigger (research/30 §3):
                 //     the committed target holds a block -> brief switch to a
                 //     nearby suggestion (prefer a free one), then return. ---
-                if (f.Current >= 0 && agentById != null
+                if (f.Current >= 0 && !f.CurrentBlocked && combat != null
                     && TryOption(options[i], f.Current, out Candidate curC)
-                    && EffectiveDistance(curC) <= TempTriggerRange
-                    && agentById.TryGetValue(f.Current, out Agent curAgent) && TargetHoldsBlock(curAgent))
+                    && EffectiveDistance(curC) <= Math.Min(TempTriggerRange, EngagementEnter(f))
+                    && combat.HoldsBlock?.Invoke(f.Current) == true)
                 {
                     _tempCooldown.TryGetValue(f.Id, out float cd);
                     if (now >= cd)
@@ -194,8 +272,7 @@ namespace CombatAI
                             if (Claims(currentClaims, c.Id) >= 2) continue;   // review 3: no temp pile-on
                             // ai141: do not temp-switch to another blocker -- the
                             // point is to hit someone who is not turtling.
-                            if (agentById != null && agentById.TryGetValue(c.Id, out Agent tca) && TargetHoldsBlock(tca))
-                                continue;
+                            if (combat.HoldsBlock?.Invoke(c.Id) == true || combat.CanAttack?.Invoke(f.Id, c.Id) != true) continue;
                             bool free = Claims(currentClaims, c.Id) == 0;
                             float sc = c.Grade * (free ? 1.6f : 0.5f) * (c.Flank ? FlankFormationPenalty : 1f);
                             if (sc > bestScore) { bestScore = sc; best = c.Id; }
@@ -205,7 +282,7 @@ namespace CombatAI
                             _temp[f.Id] = new TempState
                             {
                                 TempTarget = best, Primary = f.Current,
-                                Until = now + TempWindowSeconds, Started = now
+                                Until = float.MaxValue, Started = -1f
                             };
                             picks[i] = best;
                             fixedPick[i] = true;
@@ -213,21 +290,26 @@ namespace CombatAI
                             // review 3b: reserve the temp pick in-pass so a second
                             // agent cannot select the same temp target on stale claims
                             AddClaim(currentClaims, best, +1);
-                            Log($"[TEMP] #{f.Id} primary=#{f.Current} temp=#{best} reason=target-blocking until={TempWindowSeconds:F1}s");
                             continue;
                         }
                     }
                 }
 
-                if (f.CurrentIncoming && f.Current >= 0)
+                bool peel = keeper.TryGetValue(f.Current, out int keeperIndex) && keeperIndex != i
+                    && Claims(currentClaims, f.Current) >= 2
+                    && Array.Exists(options[i], c => c.Id != f.Current && Claims(currentClaims, c.Id) == 0
+                        && Claims(externalClaims, c.Id) == 0 && !c.Flank
+                        && EffectiveDistance(c) <= Math.Max(4f, f.Reach * 3f));
+                if (engaged[i] && (!peel || f.CurrentIncoming))
                 {
-                    // mutual engagement: the enemy targets me -> I target him
+                    // Physical combat survives small spacing/intent fluctuations.
                     picks[i] = f.Current;
                     fixedPick[i] = true;
-                    whyOf[i] = $"keep:mutual-engagement(with=#{f.Current})";
+                    whyOf[i] = $"keep:combat-engagement(with=#{f.Current})";
                     continue;
                 }
-                if (HoldActive(f))
+                if (HoldActive(f) && !peel
+                    && !Array.Exists(options[i], c => c.Id != f.Current && IncomingThreat(f, c)))
                 {
                     picks[i] = f.Current;
                     fixedPick[i] = true;
@@ -236,7 +318,7 @@ namespace CombatAI
                 }
                 bool exposed = !CurrentThreat(f, options[i]) && Array.Exists(options[i],
                     c => c.Distance <= 1.6f && (Threat(c) == 2 || (c.Incoming && c.Front < -0.5f)));
-                if (!exposed && InMeleeContact(f, options[i]))
+                if (!f.CurrentBlocked && !peel && !exposed && InMeleeContact(f, options[i]))
                 {
                     picks[i] = f.Current;
                     fixedPick[i] = true;
@@ -253,14 +335,16 @@ namespace CombatAI
                 rankedIds[i] = new List<int>();
                 rankedScore[i] = new List<float>();
                 rankedPri[i] = new List<int>();
+                bool betterApproach = !engaged[i] && TryOption(options[i], f.Current, out Candidate oldApproach)
+                    && Array.Exists(options[i], c => c.Id != f.Current && !c.Flank && c.Crossing <= oldApproach.Crossing
+                        && Claims(currentClaims, c.Id) == 0 && Claims(externalClaims, c.Id) == 0
+                        && c.Distance + 1.5f < oldApproach.Distance && c.Grade > oldApproach.Grade * 1.35f);
                 foreach (Candidate c in options[i])
                 {
                     if (Claims(externalClaims, c.Id) != 0) continue;
                     if (f.BackLine && c.Flank && c.Distance > 3f) continue;
-                    // ai142 (bug 3): incoming = the enemy's committed matrix
-                    // target is me -- no distance gate (the 15 m gate made the
-                    // tier toggle as the pair moved around 15 m).
-                    bool incoming = c.Incoming;
+                    if (f.CurrentBlocked && c.Id == f.Current) continue;
+                    bool incoming = IncomingThreat(f, c);
                     bool help = c.PressuredAlly >= 0 && pressuredFor != null
                         && pressuredFor.TryGetValue(c.PressuredAlly, out float ps) && ps >= HelpSeconds
                         && c.Distance <= HelpMeters;
@@ -274,29 +358,23 @@ namespace CombatAI
                     int pri;
                     if (incoming) pri = 4;
                     else if (help) pri = 3;
-                    else if (incumbent) pri = incumbentPiled ? 1 : 2;
+                    else if (incumbent) pri = incumbentPiled || betterApproach ? 1 : 2;
                     else if (free && EffectiveDistance(c) <= FreeEnemyMeters) pri = 2;
                     else pri = 0;
                     float grade = c.Grade * (c.Flank ? FlankFormationPenalty : 1f);
                     if (loneEnemies != null && loneEnemies.Contains(c.Id)) grade += LoneBonus;
-                    float score = pri * 10f + grade;
-                    // ai142: IN-TIER STICKINESS -- the incumbent must win within
-                    // its own tier. In the 20v20 the help tier had several
-                    // candidates and the agent bounced between them every pass
-                    // (the 0.25 grade margin was too small). +5 stays below the
-                    // 10-point tier gap, so a higher tier still wins.
-                    if (incumbent && !incumbentPiled) score += 5f;
                     rankedIds[i].Add(c.Id);
-                    rankedScore[i].Add(score);
+                    rankedScore[i].Add(grade);
                     rankedPri[i].Add(pri);
                 }
-                // insertion sort descending by score (lists are tiny)
+                // Lexicographic ordering: grade can never cross a tier boundary.
                 for (int a = 1; a < rankedScore[i].Count; a++)
                 {
                     float sc = rankedScore[i][a];
                     int id = rankedIds[i][a], pri = rankedPri[i][a];
                     int b = a - 1;
-                    while (b >= 0 && rankedScore[i][b] < sc)
+                    while (b >= 0 && Better(pri, id == f.Current, sc, id,
+                        rankedPri[i][b], rankedIds[i][b] == f.Current, rankedScore[i][b], rankedIds[i][b]))
                     {
                         rankedScore[i][b + 1] = rankedScore[i][b];
                         rankedIds[i][b + 1] = rankedIds[i][b];
@@ -314,35 +392,60 @@ namespace CombatAI
             //     join a 1v1 (2v1, lower tier), but never pile onto a target
             //     that already has 2+ committers -- hold/support instead
             //     (research/30 tier 6, GPT review B). ---
-            var claimed = new Dictionary<int, int>();   // target id -> committer count
+            // Reserve ALL published incumbents, not only fixed picks. Otherwise
+            // an earlier actor can steal a later actor's still-live commitment.
+            var claimed = new Dictionary<int, int>();
             for (int i = 0; i < n; i++)
             {
-                if (fixedPick[i] && picks[i] >= 0)
-                    claimed[picks[i]] = claimed.TryGetValue(picks[i], out int fc) ? fc + 1 : 1;
-                // review 2: the PRIMARY stays reserved during a temp switch in
-                // the arbitration table too, not only in the ranking claims --
-                // a teammate must not claim it while its attacker is away.
+                AddClaim(claimed, fighters[i].Current, +1);
+                reservedPrimary[i] = -1;
+                if (_temp.TryGetValue(fighters[i].Id, out TempState state) && state.Primary != fighters[i].Current)
+                {
+                    AddClaim(claimed, state.Primary, +1);
+                    reservedPrimary[i] = state.Primary;
+                }
+            }
+            for (int i = 0; i < n; i++)
+            {
+                if (!fixedPick[i]) continue;
+                AddClaim(claimed, fighters[i].Current, -1);
+                AddClaim(claimed, reservedPrimary[i], -1);
+                AddClaim(claimed, picks[i], +1);
                 if (_temp.TryGetValue(fighters[i].Id, out TempState ts1)
-                    && ts1.Primary >= 0 && ts1.Primary != picks[i])
-                    claimed[ts1.Primary] = claimed.TryGetValue(ts1.Primary, out int pc1) ? pc1 + 1 : 1;
+                    && ts1.Primary != picks[i])
+                    AddClaim(claimed, ts1.Primary, +1);
             }
 
             var order = new List<(float score, int fi)>();
             for (int i = 0; i < n; i++)
             {
-                if (fixedPick[i] || rankedIds[i] == null || rankedIds[i].Count == 0) continue;
+                if (fixedPick[i]) { _switchIntent.Remove(fighters[i].Id); continue; }
+                if (rankedIds[i] == null || rankedIds[i].Count == 0)
+                {
+                    picks[i] = -2;
+                    whyOf[i] = "hold:no-valid-suggestion";
+                    AddClaim(claimed, fighters[i].Current, -1);
+                    continue;
+                }
                 order.Add((rankedScore[i][0], i));
             }
-            order.Sort((a, b) => a.score != b.score ? b.score.CompareTo(a.score) : a.fi.CompareTo(b.fi));
+            order.Sort((a, b) =>
+            {
+                int ai = a.fi, bi = b.fi;
+                if (ai == bi) return 0;
+                if (Better(rankedPri[ai][0], rankedIds[ai][0] == fighters[ai].Current, a.score, fighters[ai].Id,
+                    rankedPri[bi][0], rankedIds[bi][0] == fighters[bi].Current, b.score, fighters[bi].Id)) return -1;
+                return 1;
+            });
 
             foreach (var item in order)
             {
                 int i = item.fi;
                 Fighter f = fighters[i];
+                AddClaim(claimed, f.Current, -1);
                 int chosen = -1, chosenPri = 0;
                 bool shared = false;
-                // review 3: iterate in tier order (ranked list is score-sorted,
-                // priority first) -- an INCOMING enemy (priority 4) outranks an
+                // Iterate in explicit tier order: an incoming combat threat outranks an
                 // unclaimed free enemy, HELP (3) may join up to a 2v1, and the
                 // free/grade tiers only take unclaimed targets.
                 for (int k = 0; k < rankedIds[i].Count; k++)
@@ -360,7 +463,7 @@ namespace CombatAI
                         if (cnt < 2) { chosen = id; chosenPri = pri; shared = cnt > 0; break; }
                         continue;
                     }
-                    if (cnt == 0)
+                    if (cnt == 0 || (id == f.Current && cnt < 2))
                     {
                         chosen = id; chosenPri = pri;
                         break;
@@ -415,6 +518,19 @@ namespace CombatAI
                         continue;
                     }
                 }
+                if (chosen != f.Current && chosenPri < 4 && !f.CurrentBlocked && f.Current >= 0
+                    && rankedIds[i].Contains(f.Current) && Claims(claimed, f.Current) < 2)
+                {
+                    if (!_switchIntent.TryGetValue(f.Id, out var intent) || intent.Target != chosen)
+                        _switchIntent[f.Id] = (chosen, now);
+                    if (!_switchIntent.TryGetValue(f.Id, out intent) || now - intent.Since < SwitchConfirmSeconds)
+                    {
+                        chosen = f.Current;
+                        chosenPri = PriorityOf(rankedIds[i], rankedPri[i], chosen);
+                        shared = Claims(claimed, chosen) > 0;
+                    }
+                }
+                else _switchIntent.Remove(f.Id);
                 picks[i] = chosen;
                 claimed[chosen] = (claimed.TryGetValue(chosen, out int cc) ? cc : 0) + 1;
                 string tier = TierLabel(chosenPri, chosen == f.Current);
@@ -439,9 +555,26 @@ namespace CombatAI
 
             // write the reasons back so the [MCAG] rows show the commitment tier
             for (int i = 0; i < n; i++)
+            {
                 if (whyOf[i] != null) fighters[i].Why = whyOf[i];
+            }
             return picks;
         }
+
+        private static bool Better(int priority, bool incumbent, float grade, int id,
+            int otherPriority, bool otherIncumbent, float otherGrade, int otherId)
+            => priority != otherPriority ? priority > otherPriority
+                : incumbent != otherIncumbent ? incumbent
+                : grade != otherGrade ? grade > otherGrade : id < otherId;
+
+        private static int PriorityOf(List<int> ids, List<int> priorities, int id)
+        {
+            int index = ids.IndexOf(id);
+            return index >= 0 ? priorities[index] : 0;
+        }
+
+        private static float DistanceTo(Candidate[] options, int id)
+            => TryOption(options, id, out Candidate c) ? c.Distance : float.MaxValue;
 
         private static string TierLabel(int pri, bool incumbent)
             => pri >= 4 ? "incoming" : pri >= 3 ? "help" : incumbent ? "keep" : pri == 2 ? "free" : "grade";

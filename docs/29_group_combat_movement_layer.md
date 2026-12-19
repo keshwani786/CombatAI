@@ -1,5 +1,12 @@
 # 29 — Group-combat movement layer (advance cohesion + line band/dart)
 
+Current implementation note: this document records the original movement
+design, not a complete description of the current build. Read
+`31_group_commitment_review.md` for the response4 corrections: ordinary
+target changes stage first, accepted temporary attacks dart immediately,
+weak local cohesion continues in the staging band, and targetless agents
+support behind a teammate. Tactical states remain descriptive.
+
 User spec (verbatim, Dec 15): agents advance together, roughly in line; when
 the lines meet both sides hover at 1.5–2× combat range and move back and forth
 so they can quickly come in range and attack; teammates who are separated

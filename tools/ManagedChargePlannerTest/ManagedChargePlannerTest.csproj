@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+  <ItemGroup><Compile Include="../../CombatAI/ManagedChargeTargetPlanner.cs" Link="ManagedChargeTargetPlanner.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../../CombatAI/ManagedSuggestCommit.cs" Link="ManagedSuggestCommit.cs" /></ItemGroup>
+</Project>

@@ -267,6 +267,7 @@ namespace CombatAI
             _pendingWrites.Remove(agent);
             _fixedAssignments.Remove(agent.Index);
             _fixedSharedActors.Remove(agent.Index);
+            ManagedSuggestCommit.Forget(agent.Index);
         }
 
         internal void Reset()
@@ -692,6 +693,17 @@ namespace CombatAI
             var approachSavings = new Dictionary<int, float>();
             var roster = new List<ManagedChargeTargetPlanner.Fighter>(ordered.Count);
             var fightersByTeam = new Dictionary<int, ManagedChargeTargetPlanner.Fighter[]>();
+            var commitmentContext = new ManagedSuggestCommit.CombatContext
+            {
+                IsLive = id => agentById.TryGetValue(id, out Agent live) && live != null,
+                HoldsBlock = id => agentById.TryGetValue(id, out Agent candidate)
+                    && (candidate.GetCurrentActionStage(1) == Agent.ActionStage.Defend
+                        || candidate.GetCurrentActionStage(1) == Agent.ActionStage.DefendParry),
+                CanAttack = (actorId, targetId) => agentById.TryGetValue(actorId, out Agent actor)
+                    && agentById.TryGetValue(targetId, out Agent victim)
+                    && mission.GetMissionBehavior<CombatAiMissionBehavior>()?.CanTakeTemporaryAttack(actor, victim) == true,
+                Log = line => McLog.Emit(line)
+            };
             foreach (KeyValuePair<int, List<ActorSnapshot>> teamPair in teams)
             {
                 List<ActorSnapshot> members = teamPair.Value;
@@ -791,7 +803,7 @@ namespace CombatAI
                 {
                     picks = ManagedSuggestCommit.Commit(fightersByTeam[teamPair.Key],
                         external ?? new Dictionary<int, int>(), _pressuredFor, _loneEnemies, now,
-                        agentById, StruckSince);
+                        commitmentContext, StruckSince);
                 }
                 else
                 {
@@ -845,6 +857,10 @@ namespace CombatAI
                 }
             }
             PublishCollectedPlans(mission, arena, field, now, allPublications, desiredByActor, snapshots, approachSavings);
+            if (CombatAiState.ManagedSuggestCommit)
+                foreach (ActorSnapshot snapshot in ordered)
+                    ManagedSuggestCommit.ConfirmPublished(snapshot.Id,
+                        _owned.TryGetValue(snapshot.Agent, out Agent published) ? published.Index : -1, now);
             double passMs = (Stopwatch.GetTimestamp() - started) * 1000d / Stopwatch.Frequency;
             try
             {
@@ -1409,10 +1425,8 @@ namespace CombatAI
             Vec2 offset = current != null && samples.TryGetValue(current, out AgentSample incumbentSample)
                 ? incumbentSample.Position.AsVec2 - actorSample.Position.AsVec2 : Vec2.Zero;
 
-            // ai142 (bug 3): mutual engagement has NO distance gate. The 15 m
-            // gate made the mutual lock flip on/off while the pair hovered
-            // around 15 m, and the agent oscillated between its mutual partner
-            // and a free enemy (#159 <-> #158/#161 in the 2v2 log).
+            // This is targeting intent, not proof of physical engagement. The
+            // commitment layer applies proximity hysteresis to combat locks.
             bool currentIncoming = current != null && targets.TryGetValue(current, out Agent currentTarget)
                 && ReferenceEquals(currentTarget, actor);
             // The player has no readable target slot, so a fighter engaged with
@@ -1429,6 +1443,8 @@ namespace CombatAI
                     currentIncoming = true;
             }
 
+            bool actionInFlight = IsAttackStage(actor)
+                || mission.GetMissionBehavior<CombatAiMissionBehavior>()?.HasCommittedAction(actor) == true;
             ActorSnapshot snapshot = new ActorSnapshot
             {
                 Agent = actor,
@@ -1441,9 +1457,9 @@ namespace CombatAI
                 BackLine = lineCentre.TryGetValue(actor.Team.TeamIndex, out Vec2 bc)
                     && lineFacing.TryGetValue(actor.Team.TeamIndex, out Vec2 bf)
                     && Vec2.DotProduct(actorSample.Position.AsVec2 - bc, bf) < -1.5f,
-                Held = _pendingWrites.ContainsKey(actor) || IsAttackStage(actor),
+                Held = _pendingWrites.ContainsKey(actor) || actionInFlight,
                 PendingWrite = _pendingWrites.ContainsKey(actor),
-                InAttack = !_pendingWrites.ContainsKey(actor) && IsAttackStage(actor)
+                InAttack = !_pendingWrites.ContainsKey(actor) && actionInFlight
             };
             if (snapshot.PendingWrite)
             {

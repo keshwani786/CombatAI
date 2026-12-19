@@ -1,0 +1,269 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using CombatAI;
+using C = CombatAI.ManagedChargeTargetPlanner.Candidate;
+using F = CombatAI.ManagedChargeTargetPlanner.Fighter;
+using Commit = CombatAI.ManagedSuggestCommit;
+
+internal static class SuggestionTests
+{
+    private static int _passed;
+    private static readonly Dictionary<int, int> NoExternal = new Dictionary<int, int>();
+    private static readonly Dictionary<int, float> NoPressure = new Dictionary<int, float>();
+    private static readonly HashSet<int> NoLone = new HashSet<int>();
+    private static C Option(int id, float distance = 5f, float grade = 1f, bool incoming = false, int ally = -1)
+        => new C(id, grade, distance, 1f, incoming, pressuredAlly: ally);
+    private static F Fighter(int id, int current, params C[] options)
+        => new F { Id = id, Current = current, Options = options };
+    private static int[] Plan(float time, params F[] fighters)
+        => Commit.Commit(fighters, NoExternal, NoPressure, NoLone, time, null, null);
+    private static void Check(bool condition, string message)
+    {
+        if (!condition) throw new Exception(message);
+    }
+    private static void Test(string name, Action run)
+    {
+        Commit.Reset();
+        run();
+        _passed++;
+        Console.WriteLine("PASS " + name);
+    }
+
+    internal static int Run()
+    {
+        Test("distant mutual intent permits a sustained better approach", () =>
+        {
+            F f = Fighter(1, 10, Option(10, 17f, 0.01f, true), Option(11, 5f, 1f));
+            f.CurrentIncoming = true;
+            Check(Plan(0f, f)[0] == 10, "ordinary changes must settle");
+            Check(Plan(1f, f)[0] == 11, "17m mutual intent became a permanent combat lock");
+        });
+        Test("old 15m threshold cannot cause 2v2 flip flop", () =>
+        {
+            int changes = 0, current = 10;
+            for (int pass = 0; pass < 120; pass++)
+            {
+                F f = Fighter(1, current, Option(10, pass % 2 == 0 ? 14.8f : 17f, 0.01f, true),
+                    Option(11, 5f, 1f));
+                f.CurrentIncoming = current == 10;
+                int next = Plan(pass * 0.31f, f)[0];
+                if (next != current) changes++;
+                current = next;
+            }
+            Check(changes == 1 && current == 11, $"expected one useful approach correction, got {changes}");
+        });
+        Test("physical engagement has an enter exit hysteresis band", () =>
+        {
+            F f = Fighter(1, 10, Option(10, 3f, 0.01f, true), Option(11, 1f, 20f));
+            f.CurrentIncoming = true;
+            Check(Plan(0f, f)[0] == 10, "contact not retained");
+            f.Options = new[] { Option(10, 4f, 0.01f, false), Option(11, 1f, 20f) };
+            f.CurrentIncoming = false;
+            Check(Plan(1f, f)[0] == 10, "engagement dropped inside hysteresis");
+            f.Options = new[] { Option(10, 4.6f, 0.01f), Option(11, 1f, 20f) };
+            Plan(2f, f);
+            Check(Plan(3f, f)[0] == 11, "engagement never released outside hysteresis");
+        });
+        Test("blocked mutual target is not retained", () =>
+        {
+            F f = Fighter(1, 10, Option(11));
+            f.CurrentIncoming = true;
+            f.CurrentBlocked = true;
+            f.HoldTarget = 10;
+            f.HoldAge = 0f;
+            Check(Plan(0f, f)[0] == 11, "blocked mutual/write hold prevented recovery");
+        });
+        Test("in flight action cannot be retargeted", () =>
+        {
+            F f = Fighter(1, 10, Option(10), Option(11, 1f, 100f, true));
+            f.Held = true;
+            Check(Plan(0f, f)[0] == 10, "committed swing changed targets");
+        });
+        Test("incoming tier wins even against an arbitrarily high lower grade", () =>
+        {
+            F f = Fighter(1, -1, Option(10, 1f, 100000f), Option(11, 2f, 0.001f, true));
+            Check(Plan(0f, f)[0] == 11, "grade crossed a tier boundary");
+        });
+        Test("cross agent arbitration uses tiers before grades", () =>
+        {
+            F ordinary = Fighter(1, -1, Option(10, 2f, 100000f), Option(11, 3f));
+            F helper = Fighter(2, -1, Option(10, 2f, 0.001f, ally: 30));
+            var pressure = new Dictionary<int, float> { [30] = 6f };
+            int[] result = Commit.Commit(new[] { ordinary, helper }, NoExternal, pressure, NoLone, 0f, null, null);
+            Check(result[0] == 11 && result[1] == 10, "lower tier took the help target first");
+        });
+        Test("incumbent reservations survive earlier contenders", () =>
+        {
+            F newcomer = Fighter(1, -1, Option(10, 5f, 100f), Option(11, 6f));
+            F incumbent = Fighter(2, 10, Option(10, 5f, 0.01f));
+            int[] result = Plan(0f, newcomer, incumbent);
+            Check(result[0] == 11 && result[1] == 10, "contender stole a published incumbent");
+        });
+        Test("help grade noise does not churn an incumbent", () =>
+        {
+            var pressure = new Dictionary<int, float> { [30] = 6f };
+            for (int pass = 0; pass < 100; pass++)
+            {
+                F f = Fighter(1, 10, Option(10, 5f, pass % 2 == 0 ? 0.01f : 50f, ally: 30),
+                    Option(11, 5f, pass % 2 == 0 ? 50f : 0.01f, ally: 30));
+                Check(Commit.Commit(new[] { f }, NoExternal, pressure, NoLone, pass * 0.31f, null, null)[0] == 10,
+                    "same tier grade noise changed commitment");
+            }
+        });
+        Test("twenty incumbents retain unique coverage under score and iteration noise", () =>
+        {
+            for (int pass = 0; pass < 100; pass++)
+            {
+                F[] team = Enumerable.Range(0, 20).Select(actor =>
+                    Fighter(actor, 100 + actor, Enumerable.Range(0, 20).Select(enemy =>
+                        Option(100 + enemy, 6f, ((actor * 37 + enemy * 13 + pass * 17) % 101) + 0.01f)).ToArray())).ToArray();
+                if (pass % 2 != 0) Array.Reverse(team);
+                int[] result = Plan(pass * 0.31f, team);
+                Check(result.Distinct().Count() == 20, "stable twenty-agent frontage lost coverage");
+                for (int i = 0; i < team.Length; i++)
+                    Check(result[i] == 100 + team[i].Id, $"unnecessary switch at pass {pass}, actor {team[i].Id}");
+            }
+        });
+        Test("short lived higher tier suggestion does not replace an approach", () =>
+        {
+            var pressure = new Dictionary<int, float> { [30] = 6f };
+            F f = Fighter(1, 10, Option(10), Option(11, ally: 30));
+            Check(Commit.Commit(new[] { f }, NoExternal, pressure, NoLone, 0f, null, null)[0] == 10, "instant help switch");
+            Check(Plan(0.4f, f)[0] == 10, "lost incumbent after help disappeared");
+            Check(Commit.Commit(new[] { f }, NoExternal, pressure, NoLone, 0.7f, null, null)[0] == 10, "stale switch intent");
+        });
+        Test("one excess attacker can peel without abandoning the original enemy", () =>
+        {
+            F first = Fighter(1, 10, Option(10, 2f, 1f), Option(11, 3f));
+            F second = Fighter(2, 10, Option(10, 2.5f, 1f), Option(11, 3f));
+            Plan(0f, first, second);
+            int[] result = Plan(1f, first, second);
+            Check(result.Count(x => x == 10) == 1 && result.Count(x => x == 11) == 1, "peel lost coverage");
+        });
+        Test("occupied frontage produces explicit HOLD", () =>
+        {
+            F a = Fighter(1, 10, Option(10)); a.Held = true;
+            F b = Fighter(2, 10, Option(10)); b.Held = true;
+            F support = Fighter(3, -1, Option(10));
+            Check(Plan(0f, a, b, support)[2] == -2, "third attacker piled on");
+        });
+        Test("blocked target without alternatives produces explicit HOLD", () =>
+        {
+            F f = Fighter(1, 10);
+            f.CurrentBlocked = true;
+            Check(Plan(0f, f)[0] == -2, "publisher would retain unreachable incumbent");
+        });
+        Test("temporary proposal requires a real attack opportunity", () =>
+        {
+            F f = Fighter(1, 10, Option(10, 2f), Option(11, 1.5f));
+            var combat = Context(canAttack: false);
+            int pick = Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 0f, combat, null)[0];
+            Check(pick == 10, "blocking alone triggered a target switch");
+        });
+        Test("temporary hit returns once and waits for its cooldown", () =>
+        {
+            var combat = Context();
+            F f = Fighter(1, 10, Option(10, 2f), Option(11, 1.5f));
+            Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 0f, combat, null);
+            Commit.ConfirmPublished(1, 11, 0f);
+            f.Current = 11;
+            Check(Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 0.4f, combat,
+                (actor, target, since) => target == 11)[0] == 10, "hit did not finish the temporary attack");
+            Commit.ConfirmPublished(1, 10, 0.4f);
+            f.Current = 10;
+            Check(Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 1f, combat, null)[0] == 10,
+                "temporary hit immediately retriggered a switch");
+        });
+        Test("temporary expiry lets an existing swing finish without a new switch", () =>
+        {
+            var combat = Context();
+            F f = Fighter(1, 10, Option(10, 2f), Option(11, 1.5f));
+            Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 0f, combat, null);
+            Commit.ConfirmPublished(1, 11, 0f);
+            f.Current = 11;
+            f.Held = true;
+            Check(Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 3f, combat, null)[0] == 11,
+                "expiry retargeted an existing swing");
+            f.Held = false;
+            Check(Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 3.3f, combat, null)[0] == 10,
+                "temporary attack did not return after the swing");
+        });
+        Test("temporary switch starts its window only after accepted publication", () =>
+        {
+            var combat = Context();
+            F f = Fighter(1, 10, Option(10, 2f), Option(11, 1.5f));
+            Check(Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 0f, combat, null)[0] == 11, "no proposal");
+            Check(!Commit.IsTemporaryTarget(1, 11), "unpublished proposal started movement");
+            Commit.ConfirmPublished(1, 11, 1f);
+            Check(Commit.IsTemporaryTarget(1, 11), "accepted temp not exposed to movement");
+            f.Current = 11;
+            Check(Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 3f, combat, null)[0] == 11,
+                "window measured from proposal rather than publication");
+            Check(Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 3.6f, combat, null)[0] == 10,
+                "expired temporary attack did not return");
+            Commit.ConfirmPublished(1, 10, 3.6f);
+            Check(!Commit.IsTemporaryTarget(1, 10), "return to primary triggered temporary dart");
+        });
+        Test("failed publication cannot leave a ghost temporary attack", () =>
+        {
+            var combat = Context();
+            F f = Fighter(1, 10, Option(10, 2f), Option(11, 1.5f));
+            Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 0f, combat, null);
+            Commit.ConfirmPublished(1, 10, 0f);
+            Check(!Commit.IsTemporaryTarget(1, 11), "rejected proposal stayed active");
+            Check(Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 0.3f, combat, null)[0] == 10,
+                "rejected proposal bypassed retry cooldown");
+        });
+        Test("primary remains reserved until the return is actually published", () =>
+        {
+            var combat = Context();
+            F f = Fighter(1, 10, Option(10, 2f), Option(11, 1.5f));
+            Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 0f, combat, null);
+            Commit.ConfirmPublished(1, 11, 0f);
+            f.Current = 11;
+            F other = Fighter(2, -1, Option(10, 2f), Option(12, 3f));
+            int[] result = Commit.Commit(new[] { f, other }, NoExternal, NoPressure, NoLone, 3f, combat, null);
+            Check(result[0] == 10 && result[1] == 12, "primary was exposed during return");
+            Commit.ConfirmPublished(1, 11, 3f);
+            Check(Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 3.3f, combat, null)[0] == 10,
+                "failed return was forgotten");
+        });
+        Test("temporary primary reservation is not counted twice after return", () =>
+        {
+            var combat = Context();
+            F f = Fighter(1, 10, Option(10, 2f), Option(11, 1.5f));
+            Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 0f, combat, null);
+            Commit.ConfirmPublished(1, 11, 0f);
+            f.Current = 11;
+            F other = Fighter(2, -1, Option(10, 2f));
+            int[] result = Commit.Commit(new[] { f, other }, NoExternal, NoPressure, NoLone, 3f, combat, null);
+            Check(result[0] == 10 && result[1] == 10, "one returning attacker looked like a two-attacker pile");
+        });
+        Test("temporary switch reserves its alternate during the same pass", () =>
+        {
+            var combat = Context();
+            F a = Fighter(1, 10, Option(10, 2f), Option(11, 1.5f));
+            F b = Fighter(2, 12, Option(12, 2f), Option(11, 1.5f));
+            F c = Fighter(3, 13, Option(13, 2f), Option(11, 1.5f));
+            combat.HoldsBlock = id => id != 11;
+            int[] result = Commit.Commit(new[] { a, b, c }, NoExternal, NoPressure, NoLone, 0f, combat, null);
+            Check(result.Count(x => x == 11) <= 2, "temporary picks created a three-attacker pile");
+        });
+        Test("array iteration order does not choose different targets", () =>
+        {
+            F a = Fighter(1, -1, Option(10, 5f, 2f), Option(11, 5f));
+            F b = Fighter(2, -1, Option(10, 5f, 2f), Option(11, 5f));
+            int[] forward = Plan(0f, a, b);
+            Commit.Reset();
+            int[] reverse = Plan(0f, b, a);
+            Check(forward[0] == reverse[1] && forward[1] == reverse[0], "input order changed arbitration");
+        });
+        Console.WriteLine($"{_passed} suggestion/commitment regressions passed.");
+        return 0;
+    }
+
+    private static Commit.CombatContext Context(bool canAttack = true)
+        => new Commit.CombatContext { IsLive = id => id >= 0, HoldsBlock = id => id == 10,
+            CanAttack = (actor, target) => canAttack, Log = _ => { } };
+}

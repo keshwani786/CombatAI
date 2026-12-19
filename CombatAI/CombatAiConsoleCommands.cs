@@ -1060,12 +1060,14 @@ namespace CombatAI
             string r;
             if (a == "on")
             {
+                if (!CombatAiState.ManagedSuggestCommit) ManagedSuggestCommit.Reset();
                 CombatAiState.ManagedSuggestCommit = true;
                 r = "suggest: ON -- suggestion->commitment target layer (commit + arbitration + temp quick switch).";
             }
             else if (a == "off")
             {
                 CombatAiState.ManagedSuggestCommit = false;
+                ManagedSuggestCommit.Reset();
                 r = "suggest: OFF -- legacy managed planner.";
             }
             else if (a == "" || a == "status")

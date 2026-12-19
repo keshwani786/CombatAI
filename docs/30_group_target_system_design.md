@@ -1,9 +1,10 @@
 # 30 — Group target system design: suggestion → commitment (+ temporary quick switch)
 
-Status: DESIGN ONLY (Dec 15). The current build still uses the managed
-planner as the target authority (plus the movement layer in research/29).
-This doc captures the user's spec for the NEXT layer — the suggestion-based
-target system — and the temporary quick-switch rule added on top of it.
+Status: partially implemented, pending in-game verification. Sections 1-5
+record the original spec, and section 6 records the first implementation.
+For the current commitment/publication/FSM contract and response4 fixes,
+read `31_group_commitment_review.md`; the earlier implementation notes are
+historical, not proof that the full design is complete.
 
 ## 1. User spec (from the prompt, verbatim intent)
 

@@ -618,6 +618,14 @@ namespace CombatAI
         private const int MaxIndividualAttachLogLines = 20;
 
         private readonly Dictionary<int, CombatAiOverrideComponent> _components = new Dictionary<int, CombatAiOverrideComponent>();
+
+        internal bool CanTakeTemporaryAttack(Agent actor, Agent target)
+            => actor != null && _components.TryGetValue(actor.Index, out CombatAiOverrideComponent component)
+                && component.CanTakeTemporaryAttack(target);
+
+        internal bool HasCommittedAction(Agent actor)
+            => actor != null && _components.TryGetValue(actor.Index, out CombatAiOverrideComponent component)
+                && component.CommitmentActionInFlight;
         private float _logTimer;
         private int _postureBlowGuard; // >0 while registering our synthetic crush-through blow
         private int _agentsLoggedIndividually;

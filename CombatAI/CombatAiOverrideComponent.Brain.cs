@@ -1280,8 +1280,18 @@ namespace CombatAI
         //   - their chain is still alive (ready, the block-tap gap of a feint,
         //     the swing in flight) -> not our turn, they may re-ready any frame
         //   - tempo budget: a self-started attack is followed by a breather
-        private bool MayInitiate(Agent target, bool vsHeldReady)
+        private float ThinkDelayVs(Agent target)
+            => _recoverBoost > 0f ? _thinkDelay * 0.3f
+                : target.IsMainAgent
+                    ? (CombatAiState.BrainInitiative
+                        ? _thinkDelay * (0.75f + 0.5f * MathF.Max(0f, _caution))
+                        : _thinkDelay * (2.0f - 1.5f * PlayerCombatModel.Expectation))
+                    : _thinkDelay;
+
+        private bool MayInitiate(Agent target, bool vsHeldReady, bool requireCommitment = true)
         {
+            if (requireCommitment && !ManagedAttackCommitted(target))
+                return false;
             if (!CombatAiState.BrainInitiative || !target.IsMainAgent
                 || (_pureReactiveDefense && !SparDuelGate))
                 return true;
