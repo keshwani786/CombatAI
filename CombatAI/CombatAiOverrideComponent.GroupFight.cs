@@ -1296,6 +1296,14 @@ namespace CombatAI
         private const float NmDepthDead = 0.75f;       // depth dead zone (m): inside = no correction
         private const float NmSpacingDist = 1.6f;      // lateral spacing repulsion radius (m)
         private const float NmSpacingGain = 0.55f;     // lateral push scale
+        // ai141: line spread -- the dense spawn cluster (20 agents in ~4 m) had
+        // no lateral spread at all, so the teams advanced as columns and merged
+        // into one blob. A soft, order-preserving line: rank along the lateral
+        // axis -> desired lateral offset from the team centroid.
+        private const float NmLineSpacing = 1.15f;     // metres between line neighbours
+        private const float NmLineMaxWidth = 14f;      // line width cap (adaptive spacing below)
+        private const float NmLineGain = 0.5f;         // lateral correction per metre of error
+        private const float NmLinePushMax = 0.9f;      // lateral push cap (relative to unit dir)
         private const float NmChaseFar = 0.35f;        // chase weight far away (rest = group forward)
         private const float NmChaseMax = 0.85f;        // chase weight cap at the gate (formation weight floor)
         private const float NmBlendSpanR = 4.0f;       // x reach: blend span above closeGate
@@ -1570,12 +1578,31 @@ namespace CombatAI
             bool arena = CombatAiState.ArenaFightActive;
             Vec2 pos = Agent.Position.AsVec2;
             Vec2 lat = new Vec2(-fwd.y, fwd.x);
+
+            // team centroid (all live same-team humans)
+            Vec2 sum = Vec2.Zero;
+            int teamN = 0;
+            foreach (Agent a in m.Agents)
+            {
+                if (a == null || !CombatLive(a) || !a.IsHuman || Agent.IsEnemyOf(a)) continue;
+                if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
+                sum = new Vec2(sum.x + a.Position.AsVec2.x, sum.y + a.Position.AsVec2.y);
+                teamN++;
+            }
+            if (teamN == 0) return;
+            Vec2 centre = new Vec2(sum.x / teamN, sum.y / teamN);
+            float myS = Vec2.DotProduct(new Vec2(pos.x - centre.x, pos.y - centre.y), lat);
+
             float depthSum = 0f, latPush = 0f;
             int n = 0;
+            int rank = 0;
             foreach (Agent a in m.Agents)
             {
                 if (a == null || a == Agent || !CombatLive(a) || !a.IsHuman || Agent.IsEnemyOf(a)) continue;
                 if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
+                float s = Vec2.DotProduct(new Vec2(a.Position.AsVec2.x - centre.x, a.Position.AsVec2.y - centre.y), lat);
+                // order-preserving rank along the line (ties by index, stable)
+                if (s < myS - 0.05f || (MathF.Abs(s - myS) <= 0.05f && a.Index < Agent.Index)) rank++;
                 Vec2 d = new Vec2(a.Position.AsVec2.x - pos.x, a.Position.AsVec2.y - pos.y);
                 float dist = d.Length;
                 if (dist > NmCohesionRange || dist < 0.01f) continue;
@@ -1587,15 +1614,22 @@ namespace CombatAI
                     latPush -= (latD >= 0f ? 1f : -1f) * (1f - dist / NmSpacingDist);
                 }
             }
-            if (n == 0) return;
-            meanDepth = depthSum / n;
-            if (meanDepth < -NmDepthDead) speedScale = 0.65f;   // ahead of my line: slow down
-            if (MathF.Abs(latPush) > 0.001f)
+            if (n > 0)
             {
-                float mag = MathF.Min(NmSpacingGain, MathF.Abs(latPush) * NmSpacingGain);
-                lateralPush = new Vec2(lat.x * (latPush >= 0f ? mag : -mag),
-                                       lat.y * (latPush >= 0f ? mag : -mag));
+                meanDepth = depthSum / n;
+                if (meanDepth < -NmDepthDead) speedScale = 0.65f;   // ahead of my line: slow down
             }
+            // ai141: LINE SPREAD -- desired lateral offset from the centroid for
+            // my rank along the line; the push is bounded and fades as the line
+            // fills (no fixed slots -- the rank is derived from current order).
+            float spacing = MathF.Min(NmLineSpacing, NmLineMaxWidth / MathF.Max(1, teamN - 1));
+            float sDes = (rank - (teamN - 1) * 0.5f) * spacing;
+            float lineErr = sDes - myS;
+            float linePush = MathF.Max(-NmLinePushMax, MathF.Min(NmLinePushMax, lineErr * NmLineGain));
+            if (MathF.Abs(latPush) > 0.001f)
+                linePush += MathF.Max(-NmSpacingGain, MathF.Min(NmSpacingGain, latPush * NmSpacingGain));
+            if (MathF.Abs(linePush) > 0.001f)
+                lateralPush = new Vec2(lat.x * linePush, lat.y * linePush);
         }
 
         // research 29: no live target -> rejoin the group (nearest ally, else
