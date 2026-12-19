@@ -38,6 +38,7 @@ namespace CombatAI
         private Agent.MovementControlFlag ComputeGroupFreeFightFlag(float dt)
         {
             _brainClock += dt;
+            _nmReturningToLine = false;
             Mission m = Agent.Mission;
             if (m == null) return Agent.MovementControlFlag.None;
             // Steered pair fight (user spec): permanent counterpart lock +
@@ -809,7 +810,7 @@ namespace CombatAI
 
         internal bool CanTakeTemporaryAttack(Agent target)
         {
-            if (!CombatLive(target) || _duelState != DuelState.Approach
+            if (_nmReturningToLine || !CombatLive(target) || _duelState != DuelState.Approach
                 || _defCommitState != 0 || _dodgeTime > 0f || DodgeOwnsBody
                 || _duelTimer < ThinkDelayVs(target) || _brainClock < _nextInitiateAt
                 || _brainClock < _watchUntil || !MayInitiate(target, false, requireCommitment: false))
@@ -1350,6 +1351,7 @@ namespace CombatAI
         private bool _nmDarting;
         private float _nmDartAt;
         private int _nmDartVictim = -1;
+        private bool _nmReturningToLine;
         private float _nmLogAt = -99f;
         private static int _nmLogCount;
         private const int MaxNmLogs = 1200;
@@ -1363,6 +1365,14 @@ namespace CombatAI
             Vec2 vPos = victim.Position.AsVec2;
             Vec2 vVel = victim.GetCurrentVelocity();
             float closeGate = reach * NmCloseGate;
+            bool inSwing = CommitmentActionInFlight;
+            bool hasLine = ManagedChargeTargeting.TryGetGroupFrame(Agent, out ManagedGroupTactics.Frame line);
+            bool immediate = ManagedChargeTargeting.IsImmediateThreat(Agent, victim, pd, reach);
+            var contact = new ManagedGroupTactics.Point(vPos.x, vPos.y);
+
+            _nmReturningToLine = hasLine && !inSwing && !immediate
+                && (line.Rejoining || !line.AllowsTarget(contact, reach, false));
+            if (_nmReturningToLine) return NmRejoinLine(line, pos);
 
             if (pd > closeGate)
             {
@@ -1378,7 +1388,7 @@ namespace CombatAI
                 Vec2 dir = chase;
                 float speed = 1f;
                 float align = 0f;
-                Vec2 fwd = NmGroupForward();
+                Vec2 fwd = hasLine ? new Vec2(line.Forward.X, line.Forward.Y) : NmGroupForward();
                 if (fwd.LengthSquared > 0.25f)
                 {
                     float t = MathF.Min(1f, MathF.Max(0f, (pd - closeGate) / (reach * NmBlendSpanR)));
@@ -1391,7 +1401,22 @@ namespace CombatAI
                                           chase.y * wChase + fwd.y * (1f - wChase));
                     float bl = blend.Length;
                     if (bl > 0.0001f) dir = new Vec2(blend.x / bl, blend.y / bl);
-                    NmCohesion(fwd, out float speedScale, out Vec2 lat, out align);
+                    if (hasLine && line.Contact)
+                    {
+                        var ahead = new ManagedGroupTactics.Point(pos.x + dir.x * 2f, pos.y + dir.y * 2f);
+                        var goal = line.Constrain(ahead, true, inSwing);
+                        Vec2 step = new Vec2(goal.X - pos.x, goal.Y - pos.y);
+                        _nmFacingDir = Vec2.Zero;
+                        NmSetTact(TacticalState.FrontlineReady, "close-front");
+                        if (step.Length > 0.2f)
+                        {
+                            _pairWantsMove = true;
+                            NmNoteLog("front", pd, line.NearestAlly, 0f, 0.65f);
+                            return MarchAvoid(FlatUnit(step), 0.65f, step.Length);
+                        }
+                        return Vec2.Zero;
+                    }
+                    NmCohesion(fwd, hasLine ? line.Group : -1, out float speedScale, out Vec2 lat, out align);
                     speed = speedScale;
                     if (lat.LengthSquared > 0.0001f)
                     {
@@ -1442,8 +1467,6 @@ namespace CombatAI
                 _nmArrived = false;
             }
             bool temporaryAttack = ManagedSuggestCommit.IsTemporaryTarget(Agent.Index, victim.Index);
-            bool inSwing = _duelState == DuelState.Windup || _duelState == DuelState.Release
-                || _duelState == DuelState.FeintCancel;
             if (!_nmDarting)
             {
                 if (temporaryAttack || inSwing || _brainClock >= _nmNextDartAt)
@@ -1478,7 +1501,17 @@ namespace CombatAI
                 standoff = reach * NmBandBase;
                 if (victimAttacking) standoff += reach * NmBandSwing;
                 phase = "band";
-                NmSetTact(NmIsBackline(NmGroupForward()) ? TacticalState.Support : TacticalState.FrontlineReady, "band");
+                Vec2 forward = hasLine ? new Vec2(line.Forward.X, line.Forward.Y) : NmGroupForward();
+                float depth = hasLine ? Vec2.DotProduct(pos, forward) - line.Depth : 0f;
+                NmSetTact((hasLine ? depth < -1.8f : NmIsBackline(forward))
+                    ? TacticalState.Support : TacticalState.FrontlineReady, "band");
+            }
+
+            Vec2 LineGoal(float x, float y)
+            {
+                if (!hasLine || inSwing || (line.Rejoining && immediate)) return new Vec2(x, y);
+                var goal = line.Constrain(new ManagedGroupTactics.Point(x, y), _nmDarting);
+                return new Vec2(goal.X, goal.Y);
             }
 
             // research 30 (review 2): the orbit re-roll is scored against local
@@ -1505,7 +1538,7 @@ namespace CombatAI
                     if (rotation > NmOrbitMaxRot) rotation = NmOrbitMaxRot;
                     if (rotation < -NmOrbitMaxRot) rotation = -NmOrbitMaxRot;
                     Vec2 o = RotDir(_nmOrbit, rotation);
-                    Vec2 g = new Vec2(vPos.x + vVel.x * NmLeadClose - o.x * standoff,
+                    Vec2 g = LineGoal(vPos.x + vVel.x * NmLeadClose - o.x * standoff,
                                       vPos.y + vVel.y * NmLeadClose - o.y * standoff);
                     float sc = NmOrbitScore(g, pos, allyPos, corridors) - MathF.Abs(offset) * 0.1f;
                     if (sc > bestScore) { bestScore = sc; bestOrbit = o; }
@@ -1517,11 +1550,8 @@ namespace CombatAI
 
             float sx = vPos.x + vVel.x * NmLeadClose - _nmOrbit.x * standoff;
             float sy = vPos.y + vVel.y * NmLeadClose - _nmOrbit.y * standoff;
-            if (!_nmDarting && !inSwing)
-            {
-                Vec2 goal = NmBandCohesion(new Vec2(sx, sy), pos, victim, reach);
-                sx = goal.x; sy = goal.y;
-            }
+            Vec2 lineGoal = LineGoal(sx, sy);
+            sx = lineGoal.x; sy = lineGoal.y;
             float vx = sx - pos.x, vy = sy - pos.y;
             float d = (float)System.Math.Sqrt(vx * vx + vy * vy);
 
@@ -1537,8 +1567,9 @@ namespace CombatAI
                     for (int ri = 0; ri < rots.Length; ri++)
                     {
                         Vec2 o = RotDir(_nmOrbit, rots[ri]);
-                        float gx = vPos.x + vVel.x * NmLeadClose - o.x * standoff;
-                        float gy = vPos.y + vVel.y * NmLeadClose - o.y * standoff;
+                        Vec2 candidate = LineGoal(vPos.x + vVel.x * NmLeadClose - o.x * standoff,
+                            vPos.y + vVel.y * NmLeadClose - o.y * standoff);
+                        float gx = candidate.x, gy = candidate.y;
                         float gd = (float)System.Math.Sqrt((gx - pos.x) * (gx - pos.x) + (gy - pos.y) * (gy - pos.y));
                         if (gd < 0.35f) continue;
                         if (_clear.StraightReach(Agent, new Vec2(gx, gy)) < gd - 0.25f) continue;
@@ -1577,34 +1608,21 @@ namespace CombatAI
         private float NmDartWait()
             => NmDartWaitMin + (float)DuelRng.NextDouble() * (NmDartWaitMax - NmDartWaitMin);
 
-        private Vec2 NmBandCohesion(Vec2 goal, Vec2 pos, Agent victim, float reach)
+        private Vec2 NmRejoinLine(ManagedGroupTactics.Frame line, Vec2 pos)
         {
-            Vec2 fwd = NmGroupForward();
-            if (fwd.LengthSquared < 0.01f) return goal;
-            Vec2 lateral = new Vec2(-fwd.y, fwd.x);
-            float depth = 0f, spacing = 0f;
-            int n = 0;
-            foreach (Agent ally in Agent.Mission.Agents)
-            {
-                if (ally == Agent || !CombatLive(ally) || !ally.IsHuman || ally.HasMount || ally.Team != Agent.Team) continue;
-                if (CombatAiState.ArenaFightActive && !CombatAiState.ArenaRoster.Contains(ally.Index)) continue;
-                Vec2 offset = ally.Position.AsVec2 - pos;
-                float distance = offset.Length;
-                if (distance > 4.5f || distance < 0.01f) continue;
-                depth += Vec2.DotProduct(offset, fwd);
-                n++;
-                if (distance < NmSpacingDist)
-                    spacing -= (Vec2.DotProduct(offset, lateral) >= 0f ? 1f : -1f) * (1f - distance / NmSpacingDist);
-            }
-            if (n == 0) return goal;
-            // A weak staging preference, not a correction during committed swings.
-            goal += fwd * MathF.Max(-0.3f, MathF.Min(0.3f, depth / n * 0.2f))
-                + lateral * MathF.Max(-0.3f, MathF.Min(0.3f, spacing * 0.3f));
-            Vec2 radial = goal - victim.Position.AsVec2;
-            float radius = radial.Length;
-            if (radius > 0.01f)
-                goal = victim.Position.AsVec2 + radial / radius * MathF.Max(1.5f * reach, MathF.Min(2f * reach, radius));
-            return goal;
+            _nmFacingDir = Vec2.Zero;
+            _nmDartVictim = -1;
+            _nmDarting = _nmArrived = false;
+            var goal = line.Forward * (line.Depth - 0.8f) + line.Lateral * line.Side;
+            Vec2 to = new Vec2(goal.X - pos.x, goal.Y - pos.y);
+            float d = to.Length;
+            NmSetTact(line.Rejoining ? TacticalState.Regroup : TacticalState.Recover,
+                line.Rejoining ? "separated-from-front" : "return-to-front");
+            if (d < 0.6f) { _gpairSide = 0; return Vec2.Zero; }
+            _pairWantsMove = true;
+            float speed = d > 2.5f ? 0.9f : 0.6f;
+            NmNoteLog(line.Rejoining ? "rejoin" : "recover", d, line.NearestAlly, 0f, speed);
+            return MarchAvoid(to / d, speed, d);
         }
 
         // research 29: group forward = friendly centroid -> enemy centroid over
@@ -1635,7 +1653,7 @@ namespace CombatAI
         // is a preference: a leader is slowed (never pulled backward), a
         // trailer keeps full speed, and a crowding neighbour gets a soft
         // lateral push. Dead zones keep the corrections quiet.
-        private void NmCohesion(Vec2 fwd, out float speedScale, out Vec2 lateralPush, out float meanDepth)
+        private void NmCohesion(Vec2 fwd, int group, out float speedScale, out Vec2 lateralPush, out float meanDepth)
         {
             speedScale = 1f; lateralPush = Vec2.Zero; meanDepth = 0f;
             Mission m = Agent.Mission;
@@ -1648,10 +1666,12 @@ namespace CombatAI
             Vec2 sum = Vec2.Zero;
             int teamN = 0;
             _nmLineBuf.Clear();
+            bool InLocalGroup(Agent a) => a != null && CombatLive(a) && a.IsHuman && !a.HasMount && a.Team == Agent.Team
+                && (!arena || CombatAiState.ArenaRoster.Contains(a.Index))
+                && (group < 0 || (ManagedChargeTargeting.TryGetGroupFrame(a, out ManagedGroupTactics.Frame other) && other.Group == group));
             foreach (Agent a in m.Agents)
             {
-                if (a == null || !CombatLive(a) || !a.IsHuman || a.HasMount || a.Team != Agent.Team) continue;
-                if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
+                if (!InLocalGroup(a)) continue;
                 sum = new Vec2(sum.x + a.Position.AsVec2.x, sum.y + a.Position.AsVec2.y);
                 teamN++;
             }
@@ -1662,8 +1682,7 @@ namespace CombatAI
             // could give two agents the same rank.
             foreach (Agent a in m.Agents)
             {
-                if (a == null || !CombatLive(a) || !a.IsHuman || a.HasMount || a.Team != Agent.Team) continue;
-                if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
+                if (!InLocalGroup(a)) continue;
                 float s = Vec2.DotProduct(new Vec2(a.Position.AsVec2.x - centre.x, a.Position.AsVec2.y - centre.y), lat);
                 _nmLineBuf.Add((s, a.Index));
             }
@@ -1677,8 +1696,7 @@ namespace CombatAI
             int n = 0;
             foreach (Agent a in m.Agents)
             {
-                if (a == null || a == Agent || !CombatLive(a) || !a.IsHuman || a.HasMount || a.Team != Agent.Team) continue;
-                if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
+                if (a == Agent || !InLocalGroup(a)) continue;
                 Vec2 d = new Vec2(a.Position.AsVec2.x - pos.x, a.Position.AsVec2.y - pos.y);
                 float dist = d.Length;
                 if (dist > NmCohesionRange || dist < 0.01f) continue;
@@ -1768,7 +1786,10 @@ namespace CombatAI
             bool arena = CombatAiState.ArenaFightActive;
             Vec2 pos = Agent.Position.AsVec2;
             _nmFacingDir = Vec2.Zero;
-            NmSetTact(TacticalState.Support, "no-commitment");
+            _nmReturningToLine = false;
+            if (ManagedChargeTargeting.TryGetGroupFrame(Agent, out ManagedGroupTactics.Frame line)
+                && line.HasAllies && line.Rejoining)
+                return NmRejoinLine(line, pos);
             Agent bestAlly = null, bestEnemy = null;
             float bestAD = float.MaxValue, bestED = float.MaxValue;
             int nA = 0;
@@ -1796,10 +1817,11 @@ namespace CombatAI
                 if (forward.LengthSquared < 0.01f) forward = bestAlly.LookDirection.AsVec2;
                 goPos = bestAlly.Position.AsVec2 - FlatUnit(forward) * 1.6f;
                 td = (goPos - pos).Length;
-                if (td > NmCohesionRange) NmSetTact(TacticalState.Regroup, "separated");
+                NmSetTact(td > NmCohesionRange ? TacticalState.Regroup : TacticalState.Support, "no-commitment");
             }
             else if (bestEnemy != null)
             {
+                NmSetTact(TacticalState.Support, "no-allies");
                 Vec2 away = pos - bestEnemy.Position.AsVec2;
                 if (away.Length >= MeleeReach() * 1.75f) return Vec2.Zero;
                 goPos = bestEnemy.Position.AsVec2 + FlatUnit(away) * (MeleeReach() * 1.75f);

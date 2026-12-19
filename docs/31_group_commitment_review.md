@@ -1,5 +1,8 @@
 # 31 - Group commitment review and current contracts
 
+Historical review of the ai143 build. See `32_group_fight_current_design.md`
+for the subsequent player coverage, threat precedence and close-front changes.
+
 Scope: response4 in Downloads/read.txt; managed arena Group Fight and
 foot-melee field Charge. Reviewed research/29-30, the ai142 findings,
 snapshot/path validation, suggestions/arbitration, publication, the group

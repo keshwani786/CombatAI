@@ -26,14 +26,12 @@ namespace CombatAI
         // Two fighters this close who hold each other as targets form a fighting
         // pair; a route between them is the diagonal the player sees.
         private const float PairContactMeters = 1.8f;
-        // Player intent: looking at a fighter inside combat range counts as
-        // targeting it (the main agent's engine target only appears once the
-        // player commits an attack, so the look cone is the approach-phase
-        // signal). 6 m matches the defender-layer player-look radius in
-        // GfBuildTargetCounts; 3 m answered only a player already in swing
-        // range, which read as "the AI ignores me until I hit it".
-        private const float PlayerThreatRange = 6f;
-        private const float PlayerLookDot = 0.5f;   // ~60 degree cone
+        // One sampled player focus supplies BOTH hostile intent and allied coverage.
+        private readonly ManagedGroupTactics.PlayerFocus _playerFocus = new ManagedGroupTactics.PlayerFocus();
+        private readonly ManagedGroupTactics.Frontline _frontline = new ManagedGroupTactics.Frontline();
+        private readonly Dictionary<Agent, Agent> _sampledIntents = new Dictionary<Agent, Agent>();
+        private Mission _frameMission;
+        private float _frameAt;
         // A pair this close to the route is an obstacle even when the route does
         // not pass exactly through the gap: the walk has to squeeze past them.
         private const float PairObstacleMeters = 1.2f;
@@ -191,6 +189,33 @@ namespace CombatAI
             return true;
         }
 
+        internal static bool TryGetGroupFrame(Agent actor, out ManagedGroupTactics.Frame frame)
+        {
+            frame = default;
+            return actor != null && _active?._frameMission != null && actor.Mission == _active._frameMission
+                && actor.Mission.CurrentTime - _active._frameAt <= 1f
+                && _active._frontline.Frames.TryGetValue(actor.Index, out frame);
+        }
+
+        internal static bool IsTargeting(Agent source, Agent victim)
+            => TryGetGroupIntent(source, out Agent target) && ReferenceEquals(target, victim);
+
+        internal static bool IsImmediateThreat(Agent actor, Agent enemy, float distance, float reach)
+            => distance <= MathF.Max(MeleeStickMeters, reach * 2f)
+                && (IsTargeting(enemy, actor) || (_active != null && actor?.Mission != null
+                    && _active._recentHits.TryGetValue(actor, out var hit) && hit.Attacker == enemy
+                    && actor.Mission.CurrentTime - hit.Time <= RecentHitSeconds));
+
+        internal static bool TryGetGroupIntent(Agent source, out Agent target)
+        {
+            target = null;
+            if (source == null || _active?._frameMission == null || source.Mission != _active._frameMission
+                || source.Mission.CurrentTime - _active._frameAt > 1f) return false;
+            if (AgentInManagedScope(source, source.Mission))
+                return TryGetMatrixTarget(source, out target);
+            return _active._sampledIntents.TryGetValue(source, out target) && target.IsActive() && target.Health > 0f;
+        }
+
         internal static void ClearFixedPairs()
         {
             if (_active == null) return;
@@ -303,6 +328,10 @@ namespace CombatAI
             _pressuredFor.Clear();
             _lastPassAt = -1f;
             _loneEnemies.Clear();
+            _frontline.Clear();
+            _sampledIntents.Clear();
+            _playerFocus.Clear();
+            _frameMission = null;
             ManagedSuggestCommit.Reset();
             McLog.Reset();
         }
@@ -515,7 +544,8 @@ namespace CombatAI
                 // over from the legacy group FSM so nothing can bias scoring.
                 NativeTargetScoring.ClearDemandAll();
                 CombatAiLog.Log($"[MCHARGE] scope={(arena ? "arena" : "field")} build={BuildStamp()} " +
-                    $"targeting={(CombatAiState.FixedTargetManaged ? "fixed-managed" : "managed")} (target demand suppressed); group FSM drive=on (combat actions); native movement/attacks");
+                    $"targeting={(CombatAiState.FixedTargetManaged ? "fixed-managed" : CombatAiState.ManagedSuggestCommit ? "suggest" : "legacy-managed")} " +
+                    $"movement={(CombatAiState.ManagedNativeMarch ? "frontline-march" : "pair-march")} attacks=group-fsm native-target-writes=off");
             }
 
             var targets = new Dictionary<Agent, Agent>();
@@ -588,6 +618,7 @@ namespace CombatAI
                 foreach (Agent agent in scoped)
                     targets[agent] = _owned.TryGetValue(agent, out Agent fixedTarget) ? fixedTarget : null;
             }
+            SampleGroupContext(mission, arena, now, targets, samples, targetPoolByTeam, scoped);
             Dictionary<Agent, int> pressure = CountLocalAttackers(targets, samples, arena, out HashSet<Agent> closeMelee);
             // research/30: time-weighted sustained pressure (2+ local attackers
             // held for >= 5s) feeds the commitment help rule.
@@ -659,12 +690,14 @@ namespace CombatAI
                     lineFacing[team] = f4.Normalized();
             }
             List<FightPair> fightPairs = CollectFightPairs(targets, samples);
-            var scopedIds = new HashSet<int>(scoped.ConvertAll(a => a.Index));
             var pileTargets = new HashSet<int>();
             var claimCount = new Dictionary<int, int>();
-            foreach (Agent agent in scoped)
+            foreach (KeyValuePair<Agent, Agent> claim in targets)
             {
-                if (!targets.TryGetValue(agent, out Agent t) || t == null || !scopedIds.Contains(t.Index)) continue;
+                Agent agent = claim.Key, t = claim.Value;
+                if (t == null || agent.Team == null || !agent.IsHuman || agent.HasMount
+                    || (arena && !CombatAiState.ArenaRoster.Contains(agent.Index))) continue;
+                if (!IsTargetValid(agent, t, mission, arena)) continue;
                 claimCount[t.Index] = claimCount.TryGetValue(t.Index, out int c) ? c + 1 : 1;
             }
             foreach (KeyValuePair<int, int> claim in claimCount)
@@ -702,7 +735,13 @@ namespace CombatAI
                 CanAttack = (actorId, targetId) => agentById.TryGetValue(actorId, out Agent actor)
                     && agentById.TryGetValue(targetId, out Agent victim)
                     && mission.GetMissionBehavior<CombatAiMissionBehavior>()?.CanTakeTemporaryAttack(actor, victim) == true,
-                Log = line => McLog.Emit(line)
+                CanPursue = (actorId, targetId) => !CombatAiState.ManagedNativeMarch
+                    || !snapshots.TryGetValue(actorId, out ActorSnapshot actor)
+                    || !agentById.TryGetValue(targetId, out Agent victim)
+                    || !_frontline.Frames.TryGetValue(actorId, out ManagedGroupTactics.Frame frame)
+                    || frame.AllowsTarget(new ManagedGroupTactics.Point(samples[victim].Position.x, samples[victim].Position.y),
+                        actor.Reach, immediateThreat: false),
+                Log = line => { if (McLog.Mode >= 1) McLog.Emit(line); }
             };
             foreach (KeyValuePair<int, List<ActorSnapshot>> teamPair in teams)
             {
@@ -1429,19 +1468,6 @@ namespace CombatAI
             // commitment layer applies proximity hysteresis to combat locks.
             bool currentIncoming = current != null && targets.TryGetValue(current, out Agent currentTarget)
                 && ReferenceEquals(currentTarget, actor);
-            // The player has no readable target slot, so a fighter engaged with
-            // the player NEVER showed as mutual (ai138: tgtTgt=#-1 on every
-            // player row) and missed the mutual-engagement protection. Apply the
-            // same look-direction inference the candidate scan uses: the player
-            // looking at this fighter from threat range counts as fighting it.
-            if (!currentIncoming && current != null && current.IsMainAgent
-                && offset.LengthSquared <= PlayerThreatRange * PlayerThreatRange)
-            {
-                Vec2 look = current.LookDirection.AsVec2;
-                if (look.LengthSquared > 0.0001f && offset.LengthSquared > 0.0001f
-                    && Vec2.DotProduct(look.Normalized(), -offset / MathF.Sqrt(offset.LengthSquared)) >= PlayerLookDot)
-                    currentIncoming = true;
-            }
 
             bool actionInFlight = IsAttackStage(actor)
                 || mission.GetMissionBehavior<CombatAiMissionBehavior>()?.HasCommittedAction(actor) == true;
@@ -1477,6 +1503,7 @@ namespace CombatAI
                 : MathF.Min(8f, 4f * reach);
             bool haveHit = _recentHits.TryGetValue(actor, out var hit) && now - hit.Time <= RecentHitSeconds;
             if (!haveHit) _recentHits.Remove(actor);
+            float incomingRange = MathF.Max(IncomingMeters, offset.Length * 1.35f + 2f);
             foreach (KeyValuePair<int, List<AgentSample>> teamPool in targetPoolByTeam)
             {
                 if (teamPool.Key == actor.Team.TeamIndex || teamPool.Value.Count == 0) continue;
@@ -1495,17 +1522,6 @@ namespace CombatAI
                     bool recentHit = haveHit && ReferenceEquals(enemy, hit.Attacker);
                     targets.TryGetValue(enemy, out Agent enemyTarget);
                     bool incoming = ReferenceEquals(enemyTarget, actor);
-                    // The player's own target is not exposed. A player looking at
-                    // this fighter from combat range counts as targeting it, which
-                    // is what makes the AI answer a player's attack.
-                    if (!incoming && enemy.IsMainAgent && flatDistance <= PlayerThreatRange)
-                    {
-                        Vec2 look = enemy.LookDirection.AsVec2;
-                        Vec2 toMe = actorPos - enemySample.Position.AsVec2;
-                        if (look.LengthSquared > 0.0001f && toMe.LengthSquared > 0.0001f
-                            && Vec2.DotProduct(look.Normalized(), toMe.Normalized()) >= PlayerLookDot)
-                            incoming = true;
-                    }
                     bool incomingKnown = incoming;
                     // An enemy that is targeting this fighter is known out to
                     // 20 m even when it is outside the normal candidate radius.
@@ -1517,7 +1533,7 @@ namespace CombatAI
                     // distances (20-60 m) produce empty candidate lists and the
                     // charge stands still until the enemy walks close (ai135).
                     bool unengaged = current == null;
-                    if (!unengaged && !incumbent && !(incomingKnown && flatDistance <= IncomingMeters)
+                    if (!unengaged && !incumbent && !(incomingKnown && flatDistance <= incomingRange)
                         && !(helpingAlly && flatDistance <= HelpMeters)
                         && flatDistance > MathF.Max(radius, ReliefMeters)) continue;
                     if (!IsTargetValid(actor, enemy, mission, arena)) continue;
@@ -2165,6 +2181,68 @@ namespace CombatAI
                 }
                 Pub($"#{(actor != null ? actor.Index : -1)} write-failed {ex.GetType().Name}");
                 return false;
+            }
+        }
+
+        private void SampleGroupContext(Mission mission, bool arena, float now, Dictionary<Agent, Agent> targets,
+            Dictionary<Agent, AgentSample> samples, Dictionary<int, List<AgentSample>> pool, List<Agent> scoped)
+        {
+            var bodies = new List<ManagedGroupTactics.Body>();
+            var teams = new Dictionary<int, Team>();
+            var playerEnemies = new List<ManagedGroupTactics.Body>();
+            var managed = new HashSet<Agent>(scoped);
+            Agent player = mission.MainAgent;
+            int recentHit = -1;
+            float latestHit = -1f;
+            foreach (List<AgentSample> group in pool.Values)
+                foreach (AgentSample sample in group)
+                {
+                    var body = new ManagedGroupTactics.Body(sample.Id, sample.Team.TeamIndex, sample.Position.x, sample.Position.y,
+                        managed.Contains(sample.Agent) || sample.Agent == player);
+                    teams[sample.Team.TeamIndex] = sample.Team;
+                    bodies.Add(body);
+                    if (player == null || !IsTargetValid(player, sample.Agent, mission, arena)) continue;
+                    playerEnemies.Add(body);
+                    if (_recentHits.TryGetValue(sample.Agent, out var hit) && hit.Attacker == player
+                        && now - hit.Time <= RecentHitSeconds && hit.Time > latestHit)
+                    { recentHit = sample.Id; latestHit = hit.Time; }
+                }
+            if (player != null && samples.TryGetValue(player, out AgentSample ps)
+                && (!arena || CombatAiState.ArenaRoster.Contains(player.Index)))
+            {
+                int old = _playerFocus.Target;
+                Vec2 look = player.LookDirection.AsVec2;
+                int focus = _playerFocus.Update(new ManagedGroupTactics.Point(ps.Position.x, ps.Position.y),
+                    new ManagedGroupTactics.Point(look.x, look.y), playerEnemies, now, recentHit);
+                Agent target = null;
+                foreach (List<AgentSample> group in pool.Values)
+                {
+                    int index = group.FindIndex(s => s.Id == focus);
+                    if (index >= 0) { target = group[index].Agent; break; }
+                }
+                targets[player] = target;
+                if (focus != old && McLog.Mode >= 1)
+                    McLog.Emit($"[MCCOVER] p={_pass} player=#{player.Index} focus=#{focus} previous=#{old} hit=#{recentHit}");
+            }
+            else _playerFocus.Clear();
+
+            _sampledIntents.Clear();
+            foreach (KeyValuePair<Agent, Agent> pair in targets)
+                if (pair.Value != null) _sampledIntents[pair.Key] = pair.Value;
+            _frontline.Update(bodies, now, (a, b) => a != b && (teams[a].IsEnemyOf(teams[b]) || teams[b].IsEnemyOf(teams[a])));
+            _frameMission = mission;
+            _frameAt = now;
+            if (McLog.Mode >= 1 && _pass % 10 == 0)
+            {
+                int contact = 0, rejoining = 0;
+                var clusters = new HashSet<int>();
+                foreach (ManagedGroupTactics.Frame frame in _frontline.Frames.Values)
+                {
+                    clusters.Add(frame.Group);
+                    if (frame.Contact) contact++;
+                    if (frame.Rejoining) rejoining++;
+                }
+                McLog.Emit($"[MCFRONT] p={_pass} t={now:F2} groups={clusters.Count} members={_frontline.Frames.Count} contact={contact} rejoin={rejoining}");
             }
         }
 

@@ -1290,7 +1290,7 @@ namespace CombatAI
 
         private bool MayInitiate(Agent target, bool vsHeldReady, bool requireCommitment = true)
         {
-            if (requireCommitment && !ManagedAttackCommitted(target))
+            if (requireCommitment && (_nmReturningToLine || !ManagedAttackCommitted(target)))
                 return false;
             if (!CombatAiState.BrainInitiative || !target.IsMainAgent
                 || (_pureReactiveDefense && !SparDuelGate))

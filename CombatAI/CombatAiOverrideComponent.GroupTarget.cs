@@ -166,8 +166,6 @@ namespace CombatAI
         private Vec2 _nativeWorldMove;                 // native locomotion intent, WORLD frame
         private float _nativeWorldMoveAt = -99f;
         private readonly List<Agent> _gfAtk = new List<Agent>(4);   // scan enemies targeting me, dist-sorted
-        private readonly List<int> _gfMatrixAtkIdx = new List<int>(8);     // managed-scope reverse matrix lookup buffer
-        private readonly HashSet<int> _gfMatrixAtkSet = new HashSet<int>();
         private int _gfsmLogCount;
         private float _gfsmLastAt = -99f;
         // The ACTIVE combat target for the steered pair path (_gfPair).
@@ -353,8 +351,8 @@ namespace CombatAI
                 if (a == null || !a.IsActive() || !a.IsHuman)
                     continue;
                 Agent t = null;
-                if (managedScope && ManagedChargeTargeting.AgentInManagedScope(a, m))
-                    ManagedChargeTargeting.TryGetMatrixTarget(a, out t);
+                if (managedScope)
+                    ManagedChargeTargeting.TryGetGroupIntent(a, out t);
                 else
                 {
                     try { t = a.GetTargetAgent(); }
@@ -372,7 +370,7 @@ namespace CombatAI
             // 2v1 arms the defender layer (free camera + free attack) like any
             // other double team.
             Agent main = m.MainAgent;
-            if (main != null && main.IsActive() && main.IsHuman && main.Team != null)
+            if (!managedScope && main != null && main.IsActive() && main.IsHuman && main.Team != null)
             {
                 Vec2 pLook = main.LookDirection.AsVec2;
                 if (pLook.LengthSquared > 0.0001f)
@@ -671,27 +669,16 @@ namespace CombatAI
             // (dist-sorted already). The defender pick + defender camera
             // read this set; activation keys off GfEnemyOn (6m map count).
             _gfAtk.Clear();
-            // FULL-BYPASS: in managed scope "enemy targeting me" comes from the
-            // matrix reverse lookup -- the native slots of in-scope AI agents
-            // hold native's own noise picks, not the assignments they fight by.
-            // The player is never in the matrix: human attackers keep the
-            // native-slot test exactly as before.
+            // Managed AI use matrix intent; the player uses the same inferred
+            // focus seen by the allocator and the pressure count.
             bool managedScopeAtk = ManagedChargeTargeting.ManagedScope(m);
-            if (managedScopeAtk)
-            {
-                _gfMatrixAtkIdx.Clear();
-                _gfMatrixAtkSet.Clear();
-                ManagedChargeTargeting.MatrixAttackersOn(Agent.Index, _gfMatrixAtkIdx, 8);
-                for (int mi = 0; mi < _gfMatrixAtkIdx.Count; mi++)
-                    _gfMatrixAtkSet.Add(_gfMatrixAtkIdx[mi]);
-            }
             for (int i = 0; i < _gfLookScan.Count && _gfAtk.Count < 4; i++)
             {
                 Agent e = _gfLookScan[i].e;
                 if (!CombatLive(e)) continue;
                 bool onMe;
-                if (managedScopeAtk && e.IsAIControlled)
-                    onMe = _gfMatrixAtkSet.Contains(e.Index);
+                if (managedScopeAtk)
+                    onMe = ManagedChargeTargeting.IsTargeting(e, Agent);
                 else
                 {
                     Agent nt = null;

@@ -2799,7 +2799,7 @@ namespace CombatAI
 
         private void StartDuelAttack(DuelAttackKind kind)
         {
-            if (!ManagedAttackCommitted(_duelTarget))
+            if (_nmReturningToLine || !ManagedAttackCommitted(_duelTarget))
                 return;
             // Defense-only test mode: never transition into an attack.
             if (CombatAiState.DefenseOnly)
@@ -3544,7 +3544,7 @@ namespace CombatAI
         private bool GroupCanStartAttack(Agent target)
         {
             _gfDefBlocked = false;
-            if (!ManagedAttackCommitted(target))
+            if (_nmReturningToLine || !ManagedAttackCommitted(target))
                 return false;
             if (!GroupGap)
                 return true;

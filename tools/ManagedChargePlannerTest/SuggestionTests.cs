@@ -5,6 +5,7 @@ using CombatAI;
 using C = CombatAI.ManagedChargeTargetPlanner.Candidate;
 using F = CombatAI.ManagedChargeTargetPlanner.Fighter;
 using Commit = CombatAI.ManagedSuggestCommit;
+using Tactics = CombatAI.ManagedGroupTactics;
 
 internal static class SuggestionTests
 {
@@ -52,6 +53,115 @@ internal static class SuggestionTests
                 current = next;
             }
             Check(changes == 1 && current == 11, $"expected one useful approach correction, got {changes}");
+        });
+        Test("2v2 ai143: incoming enemy beats the player's opponent before contact locks", () =>
+        {
+            var focus = new Tactics.PlayerFocus();
+            int playerTarget = focus.Update(new Tactics.Point(0, 0), new Tactics.Point(0, 1),
+                new[] { new Tactics.Body(297, 2, 0, 2.5f), new Tactics.Body(298, 2, 1.9f, 2.1f) }, 8.60f);
+            var coverage = new Dictionary<int, int> { [playerTarget] = 1 };
+            F ally = Fighter(299, 297, Option(297, 2.53f, 0.83f), Option(298, 1.88f, 0.96f, incoming: true));
+            ally.CurrentInMeleeFront = true;
+            ally.HoldTarget = 297;
+            ally.HoldAge = 0.2f;
+            Check(playerTarget == 297, "player did not claim the enemy directly ahead");
+            Check(Commit.Commit(new[] { ally }, coverage, NoPressure, NoLone, 8.60f, null, null)[0] == 298,
+                "the player's teammate joined a covered fight while taking pressure");
+        });
+        Test("a caught mistake must yield after the old swing, even without a player claim", () =>
+        {
+            F ally = Fighter(299, 297, Option(297, 2.5f, 5f), Option(298, 1.9f, 0.01f, incoming: true));
+            ally.CurrentInMeleeFront = true;
+            ally.Held = true;
+            Check(Plan(0f, ally)[0] == 297, "retargeted mid-swing");
+            ally.Held = false;
+            Check(Plan(0.31f, ally)[0] == 298, "physical contact suppressed an unanswered threat");
+        });
+        Test("comparable incoming approach is preferred without a permanent mutual lock", () =>
+        {
+            F ally = Fighter(299, 297, Option(297, 52f, 1.1f), Option(298, 53f, 1f, incoming: true));
+            Check(Plan(0f, ally)[0] == 297, "approach intent changed without confirmation");
+            Check(Plan(1f, ally)[0] == 298, "comparable incoming enemy was ignored on approach");
+            ally.Current = 298;
+            ally.Options = new[] { Option(298, 22f, 0.01f, incoming: true), Option(297, 5f, 1f) };
+            Plan(2f, ally);
+            Check(Plan(3f, ally)[0] == 297, "a distant approach intent became a combat lock");
+        });
+        Test("covered target gives way to a free enemy without needing a second managed attacker", () =>
+        {
+            F ally = Fighter(1, 10, Option(10, 2f, 50f), Option(11, 3f, 0.01f));
+            ally.CurrentInMeleeFront = true;
+            int[] pick = Commit.Commit(new[] { ally }, new Dictionary<int, int> { [10] = 1 }, NoPressure, NoLone, 0f, null, null);
+            Check(pick[0] == 11, "player coverage did not enable a peel");
+        });
+        Test("a covered enemy threatening me cannot be forbidden as an answer", () =>
+        {
+            F ally = Fighter(1, -1, Option(10, 2f, incoming: true), Option(11, 2f, 99f));
+            int[] pick = Commit.Commit(new[] { ally }, new Dictionary<int, int> { [10] = 1 }, NoPressure, NoLone, 0f, null, null);
+            Check(pick[0] == 10, "coverage suppressed a real immediate threat");
+        });
+        Test("player claim is unique, persistent across glances, and expires", () =>
+        {
+            var focus = new Tactics.PlayerFocus();
+            Tactics.Body[] enemies = { new Tactics.Body(10, 2, 0, 2), new Tactics.Body(11, 2, 2, 2) };
+            Tactics.Point pos = new Tactics.Point(0, 0);
+            Check(focus.Update(pos, new Tactics.Point(0, 1), enemies, 0f) == 10, "direct look did not give focus");
+            Check(focus.Update(pos, new Tactics.Point(1, 1), enemies, 0.31f) == 10, "single glance stole the player's claim");
+            Check(focus.Update(pos, new Tactics.Point(1, 1), enemies, 0.62f) == 11, "persistent focus did not transfer");
+            Check(focus.Update(pos, new Tactics.Point(0, -1), enemies, 1f) == 11, "short look away dropped coverage");
+            Check(focus.Update(pos, new Tactics.Point(0, -1), enemies, 2f) == -1, "stale player coverage lingered");
+        });
+        Test("frontage blocks a chase but not an immediate threat or existing action", () =>
+        {
+            var context = Context(canAttack: false);
+            context.CanPursue = (actor, victim) => victim != 10;
+            F ally = Fighter(1, 10, Option(10, 2f, 99f), Option(11, 3f, 0.01f));
+            ally.CurrentInMeleeFront = true;
+            Check(Commit.Commit(new[] { ally }, NoExternal, NoPressure, NoLone, 0f, context, null)[0] == 11,
+                "frontage rejection was ignored by contact retention");
+            ally.Held = true;
+            Check(Commit.Commit(new[] { ally }, NoExternal, NoPressure, NoLone, 0.3f, context, null)[0] == 10,
+                "frontage rejection redirected an existing action");
+            ally.Held = false;
+            ally.Options = new[] { Option(10, 2f, 99f, incoming: true), Option(11, 3f) };
+            Check(Commit.Commit(new[] { ally }, NoExternal, NoPressure, NoLone, 0.6f, context, null)[0] == 10,
+                "frontage restricted an actor from answering a present threat");
+        });
+        Test("frontline retains orientation after contact and limits band and dart drift", () =>
+        {
+            var front = new Tactics.Frontline();
+            Tactics.Body[] setup = { new Tactics.Body(1, 1, -2, 0), new Tactics.Body(2, 1, 0, 0),
+                new Tactics.Body(3, 1, 2, 0), new Tactics.Body(10, 2, 0, 9) };
+            front.Update(setup, 0f);
+            Check(!front.Frames[2].Contact && front.Frames[2].Forward.Y > 0.99f, "bad approach axis");
+            setup[3] = new Tactics.Body(10, 2, 0, -1);
+            front.Update(setup, 1f);
+            var line = front.Frames[2];
+            Check(line.Contact && line.Forward.Y > 0.99f, "overlapping lines reversed forward");
+            var orbit = new Tactics.Point(9, 9);
+            var band = line.Constrain(orbit, false);
+            var dart = line.Constrain(orbit, true);
+            Check(Math.Abs(band.X) <= 0.66f && band.Y <= 0.61f && dart.Y > band.Y && dart.Y <= 1.81f,
+                "band/dart failed to keep the local interval");
+            Check(line.Constrain(orbit, true, true).Y == orbit.Y, "line steered a swing");
+        });
+        Test("split friendly groups and a separated agent use local rejoin hysteresis", () =>
+        {
+            var front = new Tactics.Frontline();
+            var bodies = new List<Tactics.Body> {
+                new Tactics.Body(1, 1, 0, 0), new Tactics.Body(2, 1, 1, 0), new Tactics.Body(3, 1, -1, 0),
+                new Tactics.Body(4, 1, 0, -9), new Tactics.Body(5, 1, 20, 0), new Tactics.Body(6, 1, 21, 0),
+                new Tactics.Body(10, 2, 0, 3), new Tactics.Body(11, 2, 20, 3)
+            };
+            front.Update(bodies, 0f);
+            Check(front.Frames[1].Group != front.Frames[5].Group, "separate groups collapsed into one centroid");
+            Check(front.Frames[4].Rejoining && front.Frames[4].Group == front.Frames[1].Group, "straggler did not pick a nearby group");
+            bodies[3] = new Tactics.Body(4, 1, 0, -5);
+            front.Update(bodies, 0.31f);
+            Check(front.Frames[4].Rejoining, "rejoin ended before getting back in formation");
+            bodies[3] = new Tactics.Body(4, 1, 0, -3);
+            front.Update(bodies, 0.62f);
+            Check(!front.Frames[4].Rejoining, "rejoin did not finish near allies");
         });
         Test("physical engagement has an enter exit hysteresis band", () =>
         {

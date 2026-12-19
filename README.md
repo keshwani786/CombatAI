@@ -43,6 +43,11 @@ group - while the target system informs instead of forcing: every agent
 commits to a target by its own rules, and a centralized arbitration pass only
 resolves competing claims.
 
+See `32_group_fight_current_design.md` in `docs/` (mirror) or `research/`
+(ExampleMod) for the detailed post-ai143 design and acceptance checklist.
+The PDF renderer is `tools/render_group_fight_design.py` (Python + ReportLab);
+pass that Markdown file and the desired PDF output path.
+
 ### Scope and modes
 
 - **Managed scope** = arena group fight (CombatAI menu entry in the town
@@ -66,7 +71,9 @@ resolves competing claims.
    candidate list (distance, front, incoming, recent hit, projected/lead
    distance, path validity, crossing count vs fighting pairs, pressured ally,
    flank flag), fight pairs, local pressure and sustained pressure
-   (`_pressuredFor`, decayed), lone enemies (`_loneEnemies`), external claims.
+   (`_pressuredFor`, decayed), lone enemies (`_loneEnemies`), and a shared
+   local front. One inferred player focus feeds both incoming intent and
+   allied coverage; the player is not assigned an AI target.
 2. **Suggestion -> commitment** (`ManagedSuggestCommit.Commit`, per team):
    - Fixed rules: in-flight FSM/engine attack or pending write (`Held`),
      physical combat engagement, write hold, and melee contact. Mutual
@@ -74,6 +81,8 @@ resolves competing claims.
      `max(3.25 m, 2x reach)` and exits 1 m farther away; blocked targets
      cannot retain an engagement lock. Excess attackers may peel to a nearby
      free enemy while one fighter preserves coverage.
+     Incoming threats, outside coverage and invalid frontage can override
+     ordinary retention, but not an active swing.
    - **Temporary quick switch**: when the committed target holds a block
      (`Defend`/`DefendParry`) at engagement distance, a switch also requires
      an FSM-ready, in-view alternative within 1.1x strike reach that is not
@@ -81,15 +90,17 @@ resolves competing claims.
      publication (4 s cooldown after a hit, 6 s otherwise). It ends on
      window / hit / death, finishing any existing swing before returning.
      The primary stays reserved until the return is actually published.
-   - **Ranked suggestion tiers**: incoming (a physically nearby targeting threat) >
+   - **Ranked suggestion tiers**: present threat (nearby incoming or recent hit) >
+     incoming on a comparable approach >
      help (candidate attacks an ally under 2+ local attackers for >= 5 s,
      within HelpMeters) > free / viable incumbent > piled or clearly
      inferior approach incumbent > best grade. Compare tier, incumbent
      preference, then grade explicitly; no additive score can cross tiers.
      Ordinary upgrades must persist for 0.9 s. A better approach must save
      at least 1.5 m, improve grade by 35%, and not worsen crossing/flank cost.
-   - **Centralized arbitration** reserves all published incumbents and
-     temporary primaries, not just fixed picks. Losers try the next
+   - **Centralized arbitration** reserves published incumbents, outside
+     claims (including the player's focus), and temporary primaries.
+     Losers try the next
      suggestion. Joining a 1v1 is allowed when nothing is free; a target
      with 2+ committers produces explicit hold/support (`picks = -2`).
      An immediate incoming combat threat is the deliberate pile-cap exception.
@@ -98,7 +109,7 @@ resolves competing claims.
    are written (redundant republishes are skipped).
 4. **Movement** (`NativeMarchGoal` in `CombatAiOverrideComponent.GroupFight.cs`):
    - Far (pd > 3x reach): advance cohesion - chase blended toward the group
-     forward (ally centroid -> enemy centroid; chase weight 0.35 far -> 0.85
+     forward (local friendly centroid -> nearby enemy group; chase weight 0.35 far -> 0.85
      at the gate) + depth alignment and order-preserving lateral spreading.
      The 14 m width cap applies to the arena, not an entire field army.
      Arena scans use `ArenaRoster` only.
@@ -111,8 +122,10 @@ resolves competing claims.
      back out once the window elapsed and the FSM is back in Approach.
      Initial/ordinary/return target changes enter the band first; only an
      accepted temporary attack or an existing swing enters dart immediately.
-     Weak nearby-allied depth/spacing corrections persist in the band, not
-     during committed swings.
+     Both band and dart use a neighbor-relative corridor at contact.
+     The group's forward direction survives centroid overlap; existing
+     swings retain their motion. An unneeded chase outside the front
+     yields to recovery, and an isolated fighter can rejoin a local group.
    - No commitment: support about 1.6 m behind a nearby teammate rather than
      converging on the team centroid; rejoin when separated. With no allies,
      maintain defensive distance instead of chasing an uncommitted enemy.
@@ -126,7 +139,8 @@ resolves competing claims.
    - Tactical states (`[TACT]`): Regroup, GroupAdvance, FrontlineReady,
      Engage, Support (band + backline) - derived from the movement phases.
 5. **Combat FSM**: new attacks require the live matrix target, including
-   counters and ripostes. Targetless agents run defense and finish existing
+   counters and ripostes, and are withheld during return-to-line movement.
+   Targetless agents run defense and finish existing
    actions, but the nearest-enemy fallback is not attack permission.
    The group wrapper owns the clock; the nested duel FSM does not advance it twice.
    In managed scope agents dodge only the player's
@@ -140,13 +154,14 @@ resolves competing claims.
 - `dotnet run --project tools/ManagedChargePlannerTest -- suggest` exercises
   the actual commitment implementation without game assemblies, including
   multi-pass churn, claim reservation, strict tiers, and temporary publication.
-- This is not the complete group-first design. Tactical states are still
-  descriptive; local friendly-group clustering, shared/cached line snapshots,
-  gap selection and full recovery/rejoin policy remain unfinished.
+- Shared proximity groups and rejoin geometry are implemented, not yet
+  seen in-game. Tactical states are still mostly descriptive; stable
+  split/merge, coordinated tempo and route-aware gap selection remain open.
 - Unit tests and compilation cannot establish in-game formation quality,
   facing/block success, or combat results. Recheck 2v2 and 20v20 in Bannerlord.
-- See `docs/31_group_commitment_review.md` for contracts, review scope,
-  limitations, and the runtime acceptance checklist.
+- Build `9f34238e`: 32 regressions pass; Debug deploys with zero errors and
+  four existing warnings. The `32` design document records the current
+  contracts and runtime acceptance checklist.
 
 ### Console commands (group test)
 
@@ -169,15 +184,16 @@ resolves competing claims.
 | `[MCPASS]` | one line per planner pass: counts, wantChange, wrote, planMs |
 | `[MCAG]` | per-agent row: tgt, d, front, mutual, pile, atkrs, freeNear, opts (graded suggestions), depth, planned, wrote, `why=` (commitment tier), rejects |
 | `[MCWHY]` / `[MCPUB]` | why a pick was made / publication details |
+| `[MCCOVER]` / `[MCFRONT]` | inferred player claim changes / sampled local groups, contact and rejoin counts |
 | `[MCHARGE] agent=#N matrix=#M` | a real target write |
 | `[SUGGEST]` | ranked suggestion list + lone tags on a commitment change |
-| `[COMMIT]` | the agent's commitment and its tier (incoming/help/free/grade) |
-| `[ARBIT]` | a claim shared (no free candidate) |
+| `[COMMIT]` | proposed commitment and tier (threat/incoming/help/free/grade) |
+| `[ARBIT]` | a claim shared, with tier |
 | `[HOLD]` | all suggestions claimed by 2+ -> hold/support |
 | `[TEMP]` / `[TEMP-END]` | temporary quick switch start / end + reason |
 | `[HELP]` | help-tier commitment (pressured ally) |
 | `[TACT]` | tactical state transitions |
-| `[NMOVE]` | movement phase: adv/band/dart/regroup, pd, align, standoff, speed |
+| `[NMOVE]` | movement phase: adv/front/band/dart/recover/rejoin/regroup, pd, align, standoff, speed |
 | `[DUEL] ... side-attack blocked` | target-free side defense fired |
 | `[DODGE]` | dodge execution |
 | `[STUCK]` / `[RIGESC]` / `[RIGWALL]` | clearance / escape diagnostics |
@@ -190,6 +206,8 @@ resolves competing claims.
   (`Plan`, joint/exchange machinery; used when `combatai.suggest off`).
 - `ManagedSuggestCommit.cs` - the suggestion -> commitment layer: fixed
   rules, tiers, arbitration, temporary quick switch.
+- `ManagedGroupTactics.cs` - inferred player focus, local groups, contact
+  corridor and rejoin geometry.
 - `CombatAiOverrideComponent.GroupFight.cs` - group FSM drive
   (`ComputeGroupPairFlag`), `NativeMarchGoal` (advance cohesion, band/dart,
   spatial awareness), `NativeRegroupGoal`, tactical states, facing dir.
@@ -203,7 +221,8 @@ resolves competing claims.
 - Design docs: `docs/28_native_charge_movement_decoded.md` (native movement
   decode), `docs/29_group_combat_movement_layer.md` (movement layer),
   `docs/30_group_target_system_design.md` (suggestion->commitment design),
-  `docs/31_group_commitment_review.md` (current contract and verification).
+  `docs/31_group_commitment_review.md` (pre-ai143 review),
+  `docs/32_group_fight_current_design.md` (current design and verification).
 
 ## File map
 
@@ -251,7 +270,7 @@ resolves competing claims.
   target publication and scope ownership (the `_owned` matrix), sustained
   pressure / lone-enemy tracking. Enabled with `combatai.chargetarget`.
 - `ManagedSuggestCommit.cs` — suggestion->commitment layer: fixed rules,
-  ranked tiers (incoming / help / free / incumbent / grade), arbitration,
+  ranked tiers (threat / incoming / help / free / incumbent / grade), arbitration,
   temporary quick switch, hold/support fallback.
 
 **Native hooks & misc**
