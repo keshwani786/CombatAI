@@ -110,7 +110,8 @@ resolves competing claims.
    - Tactical states (`[TACT]`): Regroup, GroupAdvance, FrontlineReady,
      Engage, Support (band + backline) - derived from the movement phases.
 5. **Combat FSM** (unchanged duel brain): attack/defense on the matrix target
-   (`_forcedDuelTarget = _gfPair`). **Target-free defense**: any enemy in
+   (`_forcedDuelTarget = _gfPair`). In managed scope agents dodge only the player's
+   kicks (swing dodges are off; blocks handle swings). **Target-free defense**: any enemy in
    `AttackRelease` within reach + 1.2 m is answered by the spar side-threat
    defense (`FindSparThreat` -> `BlockFlagVs` / dodge), not only the
    committed target.

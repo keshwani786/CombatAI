@@ -140,7 +140,9 @@ namespace CombatAI
                     {
                         string reason = expired ? "expired" : hit ? "hit" : "invalid";
                         _temp.Remove(f.Id);
-                        _tempCooldown[f.Id] = now + TempCooldownSeconds;
+                        // ai141: a temp switch that never landed a hit costs a
+                        // longer cooldown than one that hit (91% expired in the log).
+                        _tempCooldown[f.Id] = now + (hit ? TempCooldownSeconds : TempCooldownSeconds * 1.5f);
                         int primary = ts.Primary;
                         if (primary >= 0 && primary != ts.TempTarget && AgentLive(agentById, primary))
                         {
@@ -190,6 +192,10 @@ namespace CombatAI
                             if (f.BackLine && c.Flank && c.Distance > 3f) continue;
                             if (Claims(externalClaims, c.Id) != 0) continue;
                             if (Claims(currentClaims, c.Id) >= 2) continue;   // review 3: no temp pile-on
+                            // ai141: do not temp-switch to another blocker -- the
+                            // point is to hit someone who is not turtling.
+                            if (agentById != null && agentById.TryGetValue(c.Id, out Agent tca) && TargetHoldsBlock(tca))
+                                continue;
                             bool free = Claims(currentClaims, c.Id) == 0;
                             float sc = c.Grade * (free ? 1.6f : 0.5f) * (c.Flank ? FlankFormationPenalty : 1f);
                             if (sc > bestScore) { bestScore = sc; best = c.Id; }
@@ -256,12 +262,22 @@ namespace CombatAI
                         && pressuredFor.TryGetValue(c.PressuredAlly, out float ps) && ps >= HelpSeconds
                         && c.Distance <= HelpMeters;
                     bool free = Claims(currentClaims, c.Id) == 0;
-                    // research/30 tiers (GPT review D): a NEW enemy targeting me
-                    // outranks everything -- the mutual rule must not only
-                    // protect an existing engagement.
-                    int pri = incoming ? 4 : help ? 3 : (free && EffectiveDistance(c) <= FreeEnemyMeters) ? 2 : (c.Id == f.Current ? 1 : 0);
+                    // ai141 log analysis: TARGET CHURN -- the incumbent must be
+                    // sticky in the approach too. Incumbent = tier 2 (same as a
+                    // free candidate) with a small margin, UNLESS it is a pile
+                    // (2+ claims): a piled incumbent drops to tier 1 so a free
+                    // enemy beats it (the free-first rule).
+                    bool incumbent = c.Id == f.Current;
+                    bool incumbentPiled = incumbent && Claims(currentClaims, c.Id) >= 2;
+                    int pri;
+                    if (incoming) pri = 4;
+                    else if (help) pri = 3;
+                    else if (incumbent) pri = incumbentPiled ? 1 : 2;
+                    else if (free && EffectiveDistance(c) <= FreeEnemyMeters) pri = 2;
+                    else pri = 0;
                     float grade = c.Grade * (c.Flank ? FlankFormationPenalty : 1f);
                     if (loneEnemies != null && loneEnemies.Contains(c.Id)) grade += LoneBonus;
+                    if (incumbent && !incumbentPiled) grade += 0.25f;   // stickiness margin vs a free candidate
                     rankedIds[i].Add(c.Id);
                     rankedScore[i].Add(pri * 10f + grade);
                     rankedPri[i].Add(pri);
@@ -379,7 +395,7 @@ namespace CombatAI
                 }
                 picks[i] = chosen;
                 claimed[chosen] = (claimed.TryGetValue(chosen, out int cc) ? cc : 0) + 1;
-                string tier = chosenPri >= 4 ? "incoming" : chosenPri >= 3 ? "help" : chosenPri == 2 ? "free" : "grade";
+                string tier = TierLabel(chosenPri, chosen == f.Current);
                 whyOf[i] = shared ? $"commit:share(#{chosen})" : $"commit:{tier}(#{chosen})";
                 if (shared)
                     Log($"[ARBIT] #{f.Id} claim #{chosen} shared (no free candidate)");
@@ -387,11 +403,11 @@ namespace CombatAI
                 {
                     var sugg = new List<string>();
                     for (int k = 0; k < rankedIds[i].Count && k < 3; k++)
-                        sugg.Add($"#{rankedIds[i][k]}({(rankedPri[i][k] >= 4 ? "incoming" : rankedPri[i][k] >= 3 ? "help" : rankedPri[i][k] == 2 ? "free" : "grade")})");
+                        sugg.Add($"#{rankedIds[i][k]}({TierLabel(rankedPri[i][k], rankedIds[i][k] == f.Current)})");
                     Log($"[SUGGEST] #{f.Id} cand=[{string.Join(",", sugg)}] lone=[{LoneList(loneEnemies, rankedIds[i])}]");
                     Log($"[COMMIT] #{f.Id} -> #{chosen} reason={whyOf[i]}");
                 }
-                if (chosenPri >= 3 && chosen != f.Current)
+                if (chosenPri == 3 && chosen != f.Current)
                 {
                     int ally = -1;
                     if (TryFindCandidate(options[i], chosen, out Candidate hc)) ally = hc.PressuredAlly;
@@ -404,6 +420,9 @@ namespace CombatAI
                 if (whyOf[i] != null) fighters[i].Why = whyOf[i];
             return picks;
         }
+
+        private static string TierLabel(int pri, bool incumbent)
+            => pri >= 4 ? "incoming" : pri >= 3 ? "help" : incumbent ? "keep" : pri == 2 ? "free" : "grade";
 
         private static bool TryFindCandidate(Candidate[] options, int id, out Candidate found)
         {

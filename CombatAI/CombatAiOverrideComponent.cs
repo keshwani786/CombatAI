@@ -1186,6 +1186,8 @@ namespace CombatAI
             _rigPrimaryLogCount = 0;
             _rigStuckLogCount = 0;
             _rigEscLogCount = 0;
+            _nmLogCount = 0;                   // ai141: [NMOVE]/[TACT] budgets per mission
+            _tactLogCount = 0;
             _glockLogCount = 0;                // Session 64/65 group budgets
             _gswingLogCount = 0;
             _gfreeLogCount = 0;
@@ -1920,8 +1922,12 @@ namespace CombatAI
             // correct-line block -- that guard is what lets a feint bite a
             // committed block.
             bool commitHeld = BrainVs(target);
+            // ai141 user directive: in managed group fights agents dodge ONLY
+            // the player's kicks -- swing dodges read as annoying hops in the
+            // melee; blocks handle swings.
+            bool managedNoSwingDodge = ManagedChargeTargeting.ManagedScope(Agent.Mission);
             if (releaseEdge && !_dodgedThisChain && ownStage != Agent.ActionStage.AttackRelease
-                && CombatAiState.DodgeEnabled && threatInReach && !_frozeThisRelease
+                && CombatAiState.DodgeEnabled && !managedNoSwingDodge && threatInReach && !_frozeThisRelease
                 && (!CombatAiState.SparMode || !_pureReactiveDefense || target.IsMainAgent)
                 && !(commitHeld && _defCommitState == 2)
                 && !_spamCounterArmed)   // Session 50: an armed spam counter needs the BLOCK to land -- never dodge it
@@ -2155,7 +2161,7 @@ namespace CombatAI
                 // as the main-target split above) -- the AI attacker's side
                 // releases always get the immediate MirrorDefend block right
                 // below, never a dodge roll.
-                if (CombatAiState.DodgeEnabled && !_dodgedThisChain
+                if (CombatAiState.DodgeEnabled && !_dodgedThisChain && !managedNoSwingDodge
                     && (!CombatAiState.SparMode || !_pureReactiveDefense || sideThreat.IsMainAgent))
                 {
                     _dodgedThisChain = true;
@@ -8691,7 +8697,8 @@ namespace CombatAI
                 // ComputeGroupFreeFightFlag, so a frozen clock made this fire
                 // once per agent and sample nothing but the pre-fight state.
                 float diagNow = Agent.Mission != null ? Agent.Mission.CurrentTime : 0f;
-                if (diagNow - _gfFlagDiagAt >= 3f && _gfFlagDiagCount < 60)
+                bool diagRelevant = eligible || CombatAiState.ArenaRoster.Contains(Agent.Index);
+                if (diagRelevant && diagNow - _gfFlagDiagAt >= 3f && _gfFlagDiagCount < 60)
                 {
                     _gfFlagDiagAt = diagNow;
                     _gfFlagDiagCount++;

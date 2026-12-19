@@ -1287,7 +1287,7 @@ namespace CombatAI
                 $"pathQueries={pathQueries} pathRejected={_pathRejected} pathErrors={_pathErrors} " +
                 $"pubQueued={_pubQueued} pubWritten={_pubWritten} released={_released} keptOwned={_keptOwned} planMs={passMs:F1}");
             foreach (string row in rows) McLog.Emit(row);
-            if (snapLines != null && (McLog.Mode >= 3 || _pass <= 150 || anomalyPass))
+            if (snapLines != null && (McLog.Mode >= 3 || _pass <= 60 || (anomalyPass && (_pass % 10 == 0))))
                 foreach (string line in snapLines) McLog.Emit(line);
         }
 
@@ -1754,8 +1754,11 @@ namespace CombatAI
                             CombatAiLog.Log($"[MCHARGE] adopt agent=#{actor.Index} target=#{desired.Index} team={snapshot.Team}");
                         }
                     }
-                    if (ownedTarget != desired) _issuedAt.Remove(actor);
+                    // ai141: an adopted target MUST get the write-hold too --
+                    // clearing _issuedAt left holdAge=- (no hold at all) and the
+                    // next pass could immediately switch away (target churn).
                     _owned[actor] = desired;
+                    _issuedAt[actor] = mission != null ? mission.CurrentTime : 0f;
                     continue;
                 }
                 if (!wants && alreadyOwned && ownedTarget == desired)

@@ -161,7 +161,10 @@ namespace CombatAI
             Vec2 d = pos - _winPos;
             float along = d.x * _winDir.x + d.y * _winDir.y;
             _winAt = -99f;   // restart the window either way (fires once)
-            if (along < MinDisplace)
+            // ai141: a moving agent whose velocity is not aligned with the
+            // command (turning / strafing / guard) was flagged stuck with no
+            // blocker (minRing 1.50, blk=none). Require low TOTAL displacement.
+            if (along < MinDisplace && d.Length < MinDisplace * 2f)
             {
                 _blocks[_blockNext] = _winDir;
                 _blockUntil[_blockNext] = now + BlockSeconds;

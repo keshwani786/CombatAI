@@ -1620,6 +1620,8 @@ namespace CombatAI
 
         // research/30 §13: a fighter behind the team centroid along the group
         // forward is in the back rank (Support / backline behaviour).
+        private bool _nmBacklineLatched;
+
         private bool NmIsBackline(Vec2 fwd)
         {
             Mission m = Agent.Mission;
@@ -1637,7 +1639,12 @@ namespace CombatAI
             }
             if (n == 0) return false;
             Vec2 c = new Vec2(sum.x / n, sum.y / n);
-            return Vec2.DotProduct(new Vec2(pos.x - c.x, pos.y - c.y), fwd) < -1.5f;
+            float depth = Vec2.DotProduct(new Vec2(pos.x - c.x, pos.y - c.y), fwd);
+            // ai141: hysteresis -- the old single threshold flipped Support <->
+            // FrontlineReady every tick as the agent moved around the centroid.
+            if (depth < -1.8f) _nmBacklineLatched = true;
+            else if (depth > -1.2f) _nmBacklineLatched = false;
+            return _nmBacklineLatched;
         }
 
         private Vec2 NativeRegroupGoal()
