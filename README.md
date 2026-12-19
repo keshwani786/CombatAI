@@ -97,7 +97,7 @@ resolves competing claims.
      standoff radius follows a band/dart cycle: BAND 1.75x reach (+0.25 when
      the victim swings) <-> DART to the strike standoff (0.85x reach, +0.5
      swing, x0.8 crowded) on a jittered rhythm (wait 0.8-2.0 s, max 2.2 s),
-     back out when the FSM returns to Approach.
+     back out once the window elapsed and the FSM is back in Approach (2.2 s is the earliest timer-based exit).
    - Regroup: no live target -> move to the ally cluster centroid (else
      nearest ally / nearest enemy) instead of standing still.
    - Spatial awareness (`AgentClearance`, shared with spar): wall ahead ->

@@ -1297,6 +1297,7 @@ namespace CombatAI
         private const float NmSpacingDist = 1.6f;      // lateral spacing repulsion radius (m)
         private const float NmSpacingGain = 0.55f;     // lateral push scale
         private const float NmChaseFar = 0.35f;        // chase weight far away (rest = group forward)
+        private const float NmChaseMax = 0.85f;        // chase weight cap at the gate (formation weight floor)
         private const float NmBlendSpanR = 4.0f;       // x reach: blend span above closeGate
         // research 29 line band + dart (step 2)
         private const float NmBandBase = 1.75f;        // x reach: line staging band centre (1.5-2.0)
@@ -1348,6 +1349,10 @@ namespace CombatAI
                 {
                     float t = MathF.Min(1f, MathF.Max(0f, (pd - closeGate) / (reach * NmBlendSpanR)));
                     float wChase = 1f - t * (1f - NmChaseFar);
+                    // review 2: keep a little formation weight even at the gate
+                    // -- the push must not become pure target-chasing right when
+                    // the lines are about to meet.
+                    if (wChase > NmChaseMax) wChase = NmChaseMax;
                     Vec2 blend = new Vec2(chase.x * wChase + fwd.x * (1f - wChase),
                                           chase.y * wChase + fwd.y * (1f - wChase));
                     float bl = blend.Length;
@@ -1378,13 +1383,6 @@ namespace CombatAI
                 _nmOrbit = new Vec2(toP.x / pd, toP.y / pd);   // hold my current side first
                 _nmRerollAt = _brainClock + NmReroll * (0.75f + 0.5f * ((Agent.Index * 37 % 100) / 100f));
             }
-            if (_brainClock >= _nmRerollAt)
-            {
-                float ang = (float)(DuelRng.NextDouble() * 2.0 - 1.0) * NmOrbitMaxRot;
-                _nmOrbit = RotDir(_nmOrbit, ang);
-                _nmRerollAt = _brainClock + NmReroll * (0.75f + 0.5f * ((Agent.Index * 37 % 100) / 100f));
-            }
-
             bool victimAttacking = false;
             try
             {
@@ -1443,6 +1441,27 @@ namespace CombatAI
                 if (victimAttacking) standoff += reach * NmBandSwing;
                 phase = "band";
                 NmSetTact(NmIsBackline(NmGroupForward()) ? TacticalState.Support : TacticalState.FrontlineReady, "band");
+            }
+
+            // research 30 (review 2): the orbit re-roll is scored against local
+            // friendly positioning + walls -- a candidate goal point on top of a
+            // teammate (or behind a wall) is penalised, so fighters keep their
+            // own lane instead of drifting into a teammate's fight.
+            if (_brainClock >= _nmRerollAt)
+            {
+                float ang = (float)(DuelRng.NextDouble() * 2.0 - 1.0) * NmOrbitMaxRot;
+                Vec2 bestOrbit = RotDir(_nmOrbit, ang);
+                float bestScore = float.MinValue;
+                for (int ci = -2; ci <= 2; ci++)
+                {
+                    Vec2 o = RotDir(_nmOrbit, ang + ci * 0.392699f);   // +-22.5 deg steps
+                    Vec2 g = new Vec2(vPos.x + vVel.x * NmLeadClose - o.x * standoff,
+                                      vPos.y + vVel.y * NmLeadClose - o.y * standoff);
+                    float sc = NmOrbitScore(g, pos);
+                    if (sc > bestScore) { bestScore = sc; bestOrbit = o; }
+                }
+                _nmOrbit = bestOrbit;
+                _nmRerollAt = _brainClock + NmReroll * (0.75f + 0.5f * ((Agent.Index * 37 % 100) / 100f));
             }
             _nmStandoffLast = standoff;
 
@@ -1692,6 +1711,31 @@ namespace CombatAI
                 if (fn > bestFree) { bestFree = fn; best = n; }
             }
             return best;
+        }
+
+        // research 30 (review 2): score a candidate orbit goal point -- penalty
+        // for a teammate standing on it (keep my own lane) and for a wall
+        // blocking the straight line to it.
+        private float NmOrbitScore(Vec2 goal, Vec2 pos)
+        {
+            float score = 0f;
+            float gx = goal.x - pos.x, gy = goal.y - pos.y;
+            float gd = (float)System.Math.Sqrt(gx * gx + gy * gy);
+            if (gd > 0.35f && _clear.StraightReach(Agent, goal) < gd - 0.25f) score -= 1.5f;
+            Mission m = Agent.Mission;
+            if (m != null)
+            {
+                bool arena = CombatAiState.ArenaFightActive;
+                foreach (Agent a in m.Agents)
+                {
+                    if (a == null || a == Agent || !CombatLive(a) || !a.IsHuman || Agent.IsEnemyOf(a)) continue;
+                    if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
+                    float dx = a.Position.AsVec2.x - goal.x, dy = a.Position.AsVec2.y - goal.y;
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < 0.81f) score -= (0.81f - d2);   // teammate on the goal point
+                }
+            }
+            return score;
         }
 
         // research/30 spatial awareness: "do not fight against a wall" -- a push

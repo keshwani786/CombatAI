@@ -288,8 +288,16 @@ namespace CombatAI
             //     (research/30 tier 6, GPT review B). ---
             var claimed = new Dictionary<int, int>();   // target id -> committer count
             for (int i = 0; i < n; i++)
+            {
                 if (fixedPick[i] && picks[i] >= 0)
                     claimed[picks[i]] = claimed.TryGetValue(picks[i], out int fc) ? fc + 1 : 1;
+                // review 2: the PRIMARY stays reserved during a temp switch in
+                // the arbitration table too, not only in the ranking claims --
+                // a teammate must not claim it while its attacker is away.
+                if (_temp.TryGetValue(fighters[i].Id, out TempState ts1)
+                    && ts1.Primary >= 0 && ts1.Primary != picks[i])
+                    claimed[ts1.Primary] = claimed.TryGetValue(ts1.Primary, out int pc1) ? pc1 + 1 : 1;
+            }
 
             var order = new List<(float score, int fi)>();
             for (int i = 0; i < n; i++)
@@ -315,23 +323,36 @@ namespace CombatAI
                 }
                 if (chosen < 0)
                 {
-                    int bestId = rankedIds[i][0];
-                    int bestPri = rankedPri[i][0];
-                    int claimsOnBest = claimed.TryGetValue(bestId, out int bc) ? bc : 0;
-                    // Joining a 1v1 (2v1) is allowed as a lower tier; a help
-                    // claim may join too. A target with 2+ committers is a
-                    // pile -- hold/support instead of piling on.
-                    if (bestPri >= 3 || claimsOnBest <= 1)
+                    // review 2: scan EVERY suggestion for a shareable one -- a
+                    // candidate with <= 1 committer (joining a 1v1 -> 2v1), or
+                    // an INCOMING target (priority 4: an enemy attacking me is
+                    // answered even if others are on it -- the one defined
+                    // exception to the attacker cap). Nothing shareable -> hold.
+                    int shareId = -1, sharePri = 0, shareClaims = 0;
+                    for (int k = 0; k < rankedIds[i].Count; k++)
                     {
-                        chosen = bestId;
-                        chosenPri = bestPri;
+                        int id = rankedIds[i][k];
+                        int cnt = claimed.TryGetValue(id, out int cc0) ? cc0 : 0;
+                        bool incomingExc = rankedPri[i][k] >= 4;
+                        if (cnt <= 1 || incomingExc)
+                        {
+                            shareId = id; sharePri = rankedPri[i][k]; shareClaims = cnt;
+                            break;
+                        }
+                    }
+                    if (shareId >= 0)
+                    {
+                        chosen = shareId;
+                        chosenPri = sharePri;
                         shared = true;
                     }
                     else
                     {
+                        int bestId = rankedIds[i][0];
+                        int claimsOnBest = claimed.TryGetValue(bestId, out int bc) ? bc : 0;
                         picks[i] = -1;
                         whyOf[i] = $"hold:support(no-free,best=#{bestId},claims={claimsOnBest})";
-                        Log($"[HOLD] #{f.Id} no free suggestion (best=#{bestId} claims={claimsOnBest}) -> hold/support");
+                        Log($"[HOLD] #{f.Id} no shareable suggestion (best=#{bestId} claims={claimsOnBest}) -> hold/support");
                         continue;
                     }
                 }
