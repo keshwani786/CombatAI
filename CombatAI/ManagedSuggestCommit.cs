@@ -91,7 +91,16 @@ namespace CombatAI
             // committed to whom -- the "free enemy" rule reads this.
             var currentClaims = new Dictionary<int, int>();
             for (int i = 0; i < n; i++)
+            {
                 AddClaim(currentClaims, fighters[i].Current, +1);
+                // research/30 (GPT review F): a temp switch publishes the temp
+                // target in the matrix, but the PRIMARY commitment must stay
+                // claimed -- teammates must not see it as a free enemy while
+                // its attacker reacts to someone else.
+                if (_temp.TryGetValue(fighters[i].Id, out TempState ts0)
+                    && ts0.Primary >= 0 && ts0.Primary != fighters[i].Current)
+                    AddClaim(currentClaims, ts0.Primary, +1);
+            }
 
             var fixedPick = new bool[n];
             var rankedIds = new List<int>[n];
@@ -161,14 +170,6 @@ namespace CombatAI
                     whyOf[i] = $"held:{f.HeldReason ?? "unknown"}";
                     continue;
                 }
-                if (f.CurrentIncoming && f.Current >= 0)
-                {
-                    // mutual engagement: the enemy targets me -> I target him
-                    picks[i] = f.Current;
-                    fixedPick[i] = true;
-                    whyOf[i] = $"keep:mutual-engagement(with=#{f.Current})";
-                    continue;
-                }
                 // --- temporary quick switch trigger (research/30 §3):
                 //     the committed target holds a block -> brief switch to a
                 //     nearby suggestion (prefer a free one), then return. ---
@@ -208,6 +209,14 @@ namespace CombatAI
                     }
                 }
 
+                if (f.CurrentIncoming && f.Current >= 0)
+                {
+                    // mutual engagement: the enemy targets me -> I target him
+                    picks[i] = f.Current;
+                    fixedPick[i] = true;
+                    whyOf[i] = $"keep:mutual-engagement(with=#{f.Current})";
+                    continue;
+                }
                 if (HoldActive(f))
                 {
                     picks[i] = f.Current;
@@ -238,11 +247,15 @@ namespace CombatAI
                 {
                     if (Claims(externalClaims, c.Id) != 0) continue;
                     if (f.BackLine && c.Flank && c.Distance > 3f) continue;
+                    bool incoming = c.Incoming && c.Distance <= MutualPairMeters;
                     bool help = c.PressuredAlly >= 0 && pressuredFor != null
                         && pressuredFor.TryGetValue(c.PressuredAlly, out float ps) && ps >= HelpSeconds
                         && c.Distance <= HelpMeters;
                     bool free = Claims(currentClaims, c.Id) == 0;
-                    int pri = help ? 3 : (free && EffectiveDistance(c) <= FreeEnemyMeters) ? 2 : (c.Id == f.Current ? 1 : 0);
+                    // research/30 tiers (GPT review D): a NEW enemy targeting me
+                    // outranks everything -- the mutual rule must not only
+                    // protect an existing engagement.
+                    int pri = incoming ? 4 : help ? 3 : (free && EffectiveDistance(c) <= FreeEnemyMeters) ? 2 : (c.Id == f.Current ? 1 : 0);
                     float grade = c.Grade * (c.Flank ? FlankFormationPenalty : 1f);
                     if (loneEnemies != null && loneEnemies.Contains(c.Id)) grade += LoneBonus;
                     rankedIds[i].Add(c.Id);
@@ -269,11 +282,14 @@ namespace CombatAI
             }
 
             // --- centralized arbitration: best-scored claim wins, the loser
-            //     takes its next suggestion; if everything is claimed the
-            //     fighter shares the best candidate (2v1 fallback). ---
-            var claimed = new Dictionary<int, int>();
+            //     takes its next suggestion. When every suggestion is claimed:
+            //     join a 1v1 (2v1, lower tier), but never pile onto a target
+            //     that already has 2+ committers -- hold/support instead
+            //     (research/30 tier 6, GPT review B). ---
+            var claimed = new Dictionary<int, int>();   // target id -> committer count
             for (int i = 0; i < n; i++)
-                if (fixedPick[i] && picks[i] >= 0) claimed[picks[i]] = i;
+                if (fixedPick[i] && picks[i] >= 0)
+                    claimed[picks[i]] = claimed.TryGetValue(picks[i], out int fc) ? fc + 1 : 1;
 
             var order = new List<(float score, int fi)>();
             for (int i = 0; i < n; i++)
@@ -299,13 +315,29 @@ namespace CombatAI
                 }
                 if (chosen < 0)
                 {
-                    chosen = rankedIds[i][0];
-                    chosenPri = rankedPri[i][0];
-                    shared = true;
+                    int bestId = rankedIds[i][0];
+                    int bestPri = rankedPri[i][0];
+                    int claimsOnBest = claimed.TryGetValue(bestId, out int bc) ? bc : 0;
+                    // Joining a 1v1 (2v1) is allowed as a lower tier; a help
+                    // claim may join too. A target with 2+ committers is a
+                    // pile -- hold/support instead of piling on.
+                    if (bestPri >= 3 || claimsOnBest <= 1)
+                    {
+                        chosen = bestId;
+                        chosenPri = bestPri;
+                        shared = true;
+                    }
+                    else
+                    {
+                        picks[i] = -1;
+                        whyOf[i] = $"hold:support(no-free,best=#{bestId},claims={claimsOnBest})";
+                        Log($"[HOLD] #{f.Id} no free suggestion (best=#{bestId} claims={claimsOnBest}) -> hold/support");
+                        continue;
+                    }
                 }
                 picks[i] = chosen;
-                if (!shared) claimed[chosen] = i;
-                string tier = chosenPri >= 3 ? "help" : chosenPri == 2 ? "free" : "grade";
+                claimed[chosen] = (claimed.TryGetValue(chosen, out int cc) ? cc : 0) + 1;
+                string tier = chosenPri >= 4 ? "incoming" : chosenPri >= 3 ? "help" : chosenPri == 2 ? "free" : "grade";
                 whyOf[i] = shared ? $"commit:share(#{chosen})" : $"commit:{tier}(#{chosen})";
                 if (shared)
                     Log($"[ARBIT] #{f.Id} claim #{chosen} shared (no free candidate)");
@@ -313,7 +345,7 @@ namespace CombatAI
                 {
                     var sugg = new List<string>();
                     for (int k = 0; k < rankedIds[i].Count && k < 3; k++)
-                        sugg.Add($"#{rankedIds[i][k]}({(rankedPri[i][k] >= 3 ? "help" : rankedPri[i][k] == 2 ? "free" : "grade")})");
+                        sugg.Add($"#{rankedIds[i][k]}({(rankedPri[i][k] >= 4 ? "incoming" : rankedPri[i][k] >= 3 ? "help" : rankedPri[i][k] == 2 ? "free" : "grade")})");
                     Log($"[SUGGEST] #{f.Id} cand=[{string.Join(",", sugg)}] lone=[{LoneList(loneEnemies, rankedIds[i])}]");
                     Log($"[COMMIT] #{f.Id} -> #{chosen} reason={whyOf[i]}");
                 }
