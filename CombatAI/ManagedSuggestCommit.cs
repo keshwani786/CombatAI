@@ -204,6 +204,9 @@ namespace CombatAI
                             picks[i] = best;
                             fixedPick[i] = true;
                             whyOf[i] = $"temp:switch(#{best})";
+                            // review 3b: reserve the temp pick in-pass so a second
+                            // agent cannot select the same temp target on stale claims
+                            AddClaim(currentClaims, best, +1);
                             Log($"[TEMP] #{f.Id} primary=#{f.Current} temp=#{best} reason=target-blocking until={TempWindowSeconds:F1}s");
                             continue;
                         }

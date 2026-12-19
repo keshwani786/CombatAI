@@ -1452,6 +1452,10 @@ namespace CombatAI
                 float ang = (float)(DuelRng.NextDouble() * 2.0 - 1.0) * NmOrbitMaxRot;
                 Vec2 bestOrbit = RotDir(_nmOrbit, ang);
                 float bestScore = float.MinValue;
+                // review 3b: collect the ally positions + fighting-pair corridor
+                // midpoints ONCE per re-roll (was a nested Mission.Agents scan
+                // per candidate -- 5x the work).
+                NmCollectOrbitContext(pos, out List<Vec2> allyPos, out List<Vec2> corridors);
                 for (int ci = -2; ci <= 2; ci++)
                 {
                     float offset = ci * 0.392699f;   // +-22.5 deg steps
@@ -1465,7 +1469,7 @@ namespace CombatAI
                     Vec2 o = RotDir(_nmOrbit, rotation);
                     Vec2 g = new Vec2(vPos.x + vVel.x * NmLeadClose - o.x * standoff,
                                       vPos.y + vVel.y * NmLeadClose - o.y * standoff);
-                    float sc = NmOrbitScore(g, pos) - MathF.Abs(offset) * 0.1f;
+                    float sc = NmOrbitScore(g, pos, allyPos, corridors) - MathF.Abs(offset) * 0.1f;
                     if (sc > bestScore) { bestScore = sc; bestOrbit = o; }
                 }
                 _nmOrbit = bestOrbit;
@@ -1721,56 +1725,6 @@ namespace CombatAI
             return best;
         }
 
-        // research 30 (review 2): score a candidate orbit goal point -- penalty
-        // for a teammate standing on it (keep my own lane) and for a wall
-        // blocking the straight line to it.
-        private float NmOrbitScore(Vec2 goal, Vec2 pos)
-        {
-            float score = 0f;
-            float gx = goal.x - pos.x, gy = goal.y - pos.y;
-            float gd = (float)System.Math.Sqrt(gx * gx + gy * gy);
-            if (gd > 0.35f && _clear.StraightReach(Agent, goal) < gd - 0.25f) score -= 1.5f;
-            Mission m = Agent.Mission;
-            if (m != null)
-            {
-                bool arena = CombatAiState.ArenaFightActive;
-                foreach (Agent a in m.Agents)
-                {
-                    if (a == null || a == Agent || !CombatLive(a) || !a.IsHuman || Agent.IsEnemyOf(a)) continue;
-                    if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
-                    float dx = a.Position.AsVec2.x - goal.x, dy = a.Position.AsVec2.y - goal.y;
-                    float d2 = dx * dx + dy * dy;
-                    if (d2 < 0.81f) score -= (0.81f - d2);   // teammate on the goal point
-                }
-                // review 3: soft penalty when the path to the goal crosses an
-                // active fighting pair's corridor (enemy + nearest ally within
-                // 1.8 m, pair midpoint near the segment) -- don't step through
-                // someone else's fight.
-                foreach (Agent e in m.Agents)
-                {
-                    if (e == null || !CombatLive(e) || !e.IsHuman || !Agent.IsEnemyOf(e)) continue;
-                    if (arena && !CombatAiState.ArenaRoster.Contains(e.Index)) continue;
-                    float ex = e.Position.AsVec2.x - pos.x, ey = e.Position.AsVec2.y - pos.y;
-                    if (ex * ex + ey * ey > 36f) continue;   // only fights near me
-                    Agent mate = null;
-                    float bestD2 = 3.24f;   // 1.8 m
-                    foreach (Agent a in m.Agents)
-                    {
-                        if (a == null || a == Agent || !CombatLive(a) || !a.IsHuman || Agent.IsEnemyOf(a)) continue;
-                        if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
-                        float dx = a.Position.AsVec2.x - e.Position.AsVec2.x, dy = a.Position.AsVec2.y - e.Position.AsVec2.y;
-                        float d2 = dx * dx + dy * dy;
-                        if (d2 < bestD2) { bestD2 = d2; mate = a; }
-                    }
-                    if (mate == null) continue;
-                    Vec2 mid = new Vec2((e.Position.AsVec2.x + mate.Position.AsVec2.x) * 0.5f,
-                                        (e.Position.AsVec2.y + mate.Position.AsVec2.y) * 0.5f);
-                    if (NmSegmentNear(pos, goal, mid, 0.9f)) score -= 0.6f;
-                }
-            }
-            return score;
-        }
-
         // Point-to-segment distance test (corridor penalty helper).
         private static bool NmSegmentNear(Vec2 a, Vec2 b, Vec2 p, float radius)
         {
@@ -1781,6 +1735,69 @@ namespace CombatAI
             if (t < 0f) t = 0f; else if (t > 1f) t = 1f;
             float cx = a.x + abx * t - p.x, cy = a.y + aby * t - p.y;
             return cx * cx + cy * cy <= radius * radius;
+        }
+
+        private readonly List<Vec2> _nmAllyPosBuf = new List<Vec2>(16);
+        private readonly List<Vec2> _nmCorridorBuf = new List<Vec2>(8);
+
+        // review 3b: collect the orbit-scoring context once per re-roll: ally
+        // positions (teammates) and fighting-pair corridor midpoints (an enemy
+        // within 6 m + its nearest ally within 1.8 m).
+        private void NmCollectOrbitContext(Vec2 pos, out List<Vec2> allyPos, out List<Vec2> corridors)
+        {
+            allyPos = _nmAllyPosBuf;
+            corridors = _nmCorridorBuf;
+            allyPos.Clear();
+            corridors.Clear();
+            Mission m = Agent.Mission;
+            if (m == null) return;
+            bool arena = CombatAiState.ArenaFightActive;
+            foreach (Agent a in m.Agents)
+            {
+                if (a == null || a == Agent || !CombatLive(a) || !a.IsHuman || Agent.IsEnemyOf(a)) continue;
+                if (arena && !CombatAiState.ArenaRoster.Contains(a.Index)) continue;
+                allyPos.Add(a.Position.AsVec2);
+            }
+            foreach (Agent e in m.Agents)
+            {
+                if (e == null || !CombatLive(e) || !e.IsHuman || !Agent.IsEnemyOf(e)) continue;
+                if (arena && !CombatAiState.ArenaRoster.Contains(e.Index)) continue;
+                Vec2 ep = e.Position.AsVec2;
+                float ex = ep.x - pos.x, ey = ep.y - pos.y;
+                if (ex * ex + ey * ey > 36f) continue;   // only fights near me
+                Vec2 bestA = Vec2.Zero;
+                float bestD2 = 3.24f;   // 1.8 m
+                bool found = false;
+                for (int i = 0; i < allyPos.Count; i++)
+                {
+                    float dx = allyPos[i].x - ep.x, dy = allyPos[i].y - ep.y;
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < bestD2) { bestD2 = d2; bestA = allyPos[i]; found = true; }
+                }
+                if (!found) continue;
+                corridors.Add(new Vec2((ep.x + bestA.x) * 0.5f, (ep.y + bestA.y) * 0.5f));
+            }
+        }
+
+        // research 30 (review 2): score a candidate orbit goal point -- penalty
+        // for a teammate standing on it (keep my own lane), for a wall blocking
+        // the straight line to it, and for the path crossing a fighting-pair
+        // corridor.
+        private float NmOrbitScore(Vec2 goal, Vec2 pos, List<Vec2> allyPos, List<Vec2> corridors)
+        {
+            float score = 0f;
+            float gx = goal.x - pos.x, gy = goal.y - pos.y;
+            float gd = (float)System.Math.Sqrt(gx * gx + gy * gy);
+            if (gd > 0.35f && _clear.StraightReach(Agent, goal) < gd - 0.25f) score -= 1.5f;
+            for (int i = 0; i < allyPos.Count; i++)
+            {
+                float dx = allyPos[i].x - goal.x, dy = allyPos[i].y - goal.y;
+                float d2 = dx * dx + dy * dy;
+                if (d2 < 0.81f) score -= (0.81f - d2);   // teammate on the goal point
+            }
+            for (int i = 0; i < corridors.Count; i++)
+                if (NmSegmentNear(pos, goal, corridors[i], 0.9f)) score -= 0.6f;
+            return score;
         }
 
         // research/30 spatial awareness: "do not fight against a wall" -- a push
