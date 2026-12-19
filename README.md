@@ -12,11 +12,13 @@ scales with the situation:
 - **2v1** — a defender layer: the outnumbered agent targets only the enemies
   attacking it, keeps them in view with a free camera, defends first, while
   coordinated attacker positioning keeps it from being surrounded.
-- **Group fights / Charge targeting** — coordinated target selection research.
-  The current experimental path is a managed Charge target planner that writes
-  targets through the public API while native movement, facing, attacks and
-  defense remain authoritative. Older group FSM/rig layers and native-target
-  hook experiments remain in the tree as opt-in/reference implementations.
+- **Group fights / Charge** — a layered managed design: agents advance
+  together in a loose line, hover at 1.5-2x reach and dart in to strike; the
+  target system is an information service (graded suggestions) and every
+  agent commits to a target by its own rules with centralized arbitration; a
+  temporary quick switch reacts to a blocking target; defense is target-free
+  (any enemy release is answered); spatial awareness keeps fighters off
+  walls and rocks. See "Group fight design (managed Charge)" below.
 
 .NET Framework 4.7.2 · Harmony 2 · MCM v5 · builds against the installed game's
 TaleWorlds.* assemblies; output is a module DLL.
@@ -33,6 +35,141 @@ TaleWorlds.* assemblies; output is a module DLL.
   blocks, parries and dodges, with per-opponent modeling.
 - Group modes layer target selection, a defender FSM for 2v1s, coordinated
   target swaps and rigged movement on top of native locomotion.
+
+## Group fight design (managed Charge)
+
+The goal: agents push together as a group, meet the enemy line and fight as a
+group - while the target system informs instead of forcing: every agent
+commits to a target by its own rules, and a centralized arbitration pass only
+resolves competing claims.
+
+### Scope and modes
+
+- **Managed scope** = arena group fight (CombatAI menu entry in the town
+  arena; default 2v2, `combatai.groupsize N`) **or** any field/custom battle
+  where the formation has a Charge order (`ManagedChargeTargeting.ManagedScope`).
+- **Full bypass**: the managed target matrix (`_owned`) is the ONLY target
+  authority. The native target slot is never read and never written; native
+  auto-select keeps running (crash invariant: a melee target is never null)
+  but behaviour ignores it (`ManagedChargeTargeting.NativeWritesEnabled = false`).
+- Defaults are ON so no console command is needed for the standard test:
+  `combatai.chargetarget` (managed targeting), `combatai.nativemarch`
+  (native-shaped movement), `combatai.suggest` (suggestion->commitment layer).
+  Each has an `off` switch for A/B against the previous behaviour.
+
+### Layers (top to bottom)
+
+1. **Battlefield snapshot** (`ManagedChargeTargeting.PlanAndPublish`, 0.30 s
+   cadence): live agent samples, per-team centroid/facing, per-fighter
+   candidate list (distance, front, incoming, recent hit, projected/lead
+   distance, path validity, crossing count vs fighting pairs, pressured ally,
+   flank flag), fight pairs, local pressure and sustained pressure
+   (`_pressuredFor`, decayed), lone enemies (`_loneEnemies`), external claims.
+2. **Suggestion -> commitment** (`ManagedSuggestCommit.Commit`, per team):
+   - Fixed rules: attack stage / pending write (`Held`), mutual engagement
+     (`CurrentIncoming`), write hold (`HoldActive`), melee-contact stickiness
+     (with the exposed exception), and the temporary quick switch state.
+   - **Temporary quick switch**: when the committed target holds a block
+     (`Defend`/`DefendParry`) within 5 m, the agent switches to a nearby
+     (<= 4 m) suggestion - preferring a free one - for 2.5 s (4 s cooldown),
+     then returns to the primary (if alive). Ends on window / hit / death.
+     The primary stays claimed for teammates while the temp is active.
+   - **Ranked suggestion tiers**: incoming (an enemy now targeting me) >
+     help (candidate attacks an ally under 2+ local attackers for >= 5 s,
+     within HelpMeters) > free (unclaimed by teammates, near) > incumbent >
+     best grade. Formation cost: flank penalty 0.8, lone-enemy bonus 0.15,
+     backline flank veto.
+   - **Centralized arbitration**: claims are counted; best score claims first,
+     losers take their next suggestion. Joining a 1v1 (2v1) is allowed when
+     nothing is free; a target with 2+ committers is a pile -> hold/support
+     (`picks = -1`, `[HOLD]`).
+3. **Matrix publication** (`CollectTeamPlan` -> `PublishCollectedPlans` ->
+   `WritePublication`): the picks are written into `_owned`; only real changes
+   are written (redundant republishes are skipped).
+4. **Movement** (`NativeMarchGoal` in `CombatAiOverrideComponent.GroupFight.cs`):
+   - Far (pd > 3x reach): advance cohesion - chase blended toward the group
+     forward (ally centroid -> enemy centroid; chase weight 0.35 far -> 1.0
+     at the gate) + depth alignment (leaders slow, never backward) + lateral
+     spacing push; dead zones. Arena scans use `ArenaRoster` only.
+   - Close (pd <= 3x reach): standoff-orbit goal decoded from native
+     `steer_submit_chase`: goal = victimPos + velocityLead - orbitDir *
+     standoff, orbitDir re-rolled by random +-45 deg every ~1.6 s. The
+     standoff radius follows a band/dart cycle: BAND 1.75x reach (+0.25 when
+     the victim swings) <-> DART to the strike standoff (0.85x reach, +0.5
+     swing, x0.8 crowded) on a jittered rhythm (wait 0.8-2.0 s, max 2.2 s),
+     back out when the FSM returns to Approach.
+   - Regroup: no live target -> move to the ally cluster centroid (else
+     nearest ally / nearest enemy) instead of standing still.
+   - Spatial awareness (`AgentClearance`, shared with spar): wall ahead ->
+     sidestep around (rotated clearance pick); orbit goal checked with an
+     unbounded straight-line fit probe (`StraightReach`) and rotated to the
+     open side when blocked; clearance ring + mission boundary push the
+     standoff goal 0.6 m off walls.
+   - Facing: advance faces the group forward (`_nmFacingDir`); combat faces
+     the target (native steer channel).
+   - Tactical states (`[TACT]`): Regroup, GroupAdvance, FrontlineReady,
+     Engage, Support (band + backline) - derived from the movement phases.
+5. **Combat FSM** (unchanged duel brain): attack/defense on the matrix target
+   (`_forcedDuelTarget = _gfPair`). **Target-free defense**: any enemy in
+   `AttackRelease` within reach + 1.2 m is answered by the spar side-threat
+   defense (`FindSparThreat` -> `BlockFlagVs` / dodge), not only the
+   committed target.
+
+### Console commands (group test)
+
+- `combatai.chargetarget [on|off]` - managed Charge targeting (default on).
+- `combatai.suggest [on|off]` - suggestion->commitment layer (default on;
+  off = legacy planner `ManagedChargeTargetPlanner.Plan`).
+- `combatai.nativemarch [on|off]` - native-shaped movement (default on;
+  off = legacy beeline march).
+- `combatai.groupsize N` - arena group fight team size (default 2v2).
+- `combatai.mchargelog [off|decisions|full|snap]` - diagnostic verbosity
+  (default full; budget 25k lines per fight, auto-reset per mission).
+- `combatai.fixedtargetmanaged [on|off]` - fixed sticky 1v1 pairs test.
+- `combatai.status` - current flags.
+
+### Log lines to review
+
+| Line | Meaning |
+|---|---|
+| `[MCHARGE] scope=... build=...` | managed scope start (build stamp = MVID) |
+| `[MCPASS]` | one line per planner pass: counts, wantChange, wrote, planMs |
+| `[MCAG]` | per-agent row: tgt, d, front, mutual, pile, atkrs, freeNear, opts (graded suggestions), depth, planned, wrote, `why=` (commitment tier), rejects |
+| `[MCWHY]` / `[MCPUB]` | why a pick was made / publication details |
+| `[MCHARGE] agent=#N matrix=#M` | a real target write |
+| `[SUGGEST]` | ranked suggestion list + lone tags on a commitment change |
+| `[COMMIT]` | the agent's commitment and its tier (incoming/help/free/grade) |
+| `[ARBIT]` | a claim shared (no free candidate) |
+| `[HOLD]` | all suggestions claimed by 2+ -> hold/support |
+| `[TEMP]` / `[TEMP-END]` | temporary quick switch start / end + reason |
+| `[HELP]` | help-tier commitment (pressured ally) |
+| `[TACT]` | tactical state transitions |
+| `[NMOVE]` | movement phase: adv/band/dart/regroup, pd, align, standoff, speed |
+| `[DUEL] ... side-attack blocked` | target-free side defense fired |
+| `[DODGE]` | dodge execution |
+| `[STUCK]` / `[RIGESC]` / `[RIGWALL]` | clearance / escape diagnostics |
+
+### Files
+
+- `ManagedChargeTargeting.cs` - managed scope, snapshot, validation,
+  publication, matrix `_owned`, pressure/lone tracking, temp-state bridge.
+- `ManagedChargeTargetPlanner.cs` - candidate grading + the legacy planner
+  (`Plan`, joint/exchange machinery; used when `combatai.suggest off`).
+- `ManagedSuggestCommit.cs` - the suggestion -> commitment layer: fixed
+  rules, tiers, arbitration, temporary quick switch.
+- `CombatAiOverrideComponent.GroupFight.cs` - group FSM drive
+  (`ComputeGroupPairFlag`), `NativeMarchGoal` (advance cohesion, band/dart,
+  spatial awareness), `NativeRegroupGoal`, tactical states, facing dir.
+- `CombatAiOverrideComponent.GroupTarget.cs` - legacy group target/FSM
+  interactions (defender layer etc.).
+- `AgentClearance.cs`, `ClearanceMath.cs` - clearance ring, wall probe,
+  `StraightReach`, boundary, stuck watch.
+- `CombatAiMissionBehavior.cs` - flags/state (`ManagedChargeTargets`,
+  `ManagedSuggestCommit`, `ManagedNativeMarch`, `GroupFightTeamSize`...).
+- `CombatAiConsoleCommands.cs` - the `combatai.*` commands.
+- Design docs: `docs/28_native_charge_movement_decoded.md` (native movement
+  decode), `docs/29_group_combat_movement_layer.md` (movement layer),
+  `docs/30_group_target_system_design.md` (suggestion->commitment design).
 
 ## File map
 
@@ -72,13 +209,16 @@ TaleWorlds.* assemblies; output is a module DLL.
 - `ArenaOverhaulBridge.cs`, `ArenaTeamPracticePatch.cs`, `ArenaShieldPatch.cs`,
   `CombatAiArenaBehavior.cs` — arena integration.
 
-**Managed Charge targeting (experimental)**
-- `ManagedChargeTargetPlanner.cs` — pure team-level target planner: candidate
-  ranking, bilateral crossed-pair exchange, bounded 2v1 peel, close-front
-  join veto.
+**Managed Charge targeting (group fight)**
+- `ManagedChargeTargetPlanner.cs` — candidate grading + the legacy team-level
+  planner: ranking, bilateral crossed-pair exchange, bounded 2v1 peel,
+  close-front join veto (used when `combatai.suggest off`).
 - `ManagedChargeTargeting.cs` — mission-thread snapshot, reach/path validation,
-  target publication and scope ownership. Enabled with `combatai.chargetarget`;
-  native locomotion and combat actions are intentionally left in charge.
+  target publication and scope ownership (the `_owned` matrix), sustained
+  pressure / lone-enemy tracking. Enabled with `combatai.chargetarget`.
+- `ManagedSuggestCommit.cs` — suggestion->commitment layer: fixed rules,
+  ranked tiers (incoming / help / free / incumbent / grade), arbitration,
+  temporary quick switch, hold/support fallback.
 
 **Native hooks & misc**
 - `NativeSteerOverride.cs`, `NativeTargetGuard.cs`,
