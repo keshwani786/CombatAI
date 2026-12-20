@@ -1,4 +1,4 @@
-"""Render the group-fight Markdown into a vector PDF (requires reportlab)."""
+"""Render the player-facing group-fight guide into a vector PDF."""
 
 import argparse
 import html
@@ -95,115 +95,98 @@ def overview(c, w):
     text(c, "Enemy front", 104, 16, 8, RED, BOLD)
 
 
-def pipeline(c, w):
-    items = [("Snapshot", "bodies + focus"), ("Perception", "front + claims"), ("Selection", "rank + validate"), ("Publish", "live matrix")]
-    bw = 109
-    for i, (label, sub) in enumerate(items):
-        x = 12 + i * (w - 24 - bw) / 3
-        box(c, x, 108, bw, 40, label, sub)
-        if i < len(items) - 1:
-            arrow(c, x + bw + 1, 128, x + (w - 24 - bw) / 3 - 1, 128)
-    for label, sub, x in (("Movement", "local frame + target", 95), ("Combat FSM", "offense + defense", 286)):
-        box(c, x, 27, 130, 40, label, sub)
-        arrow(c, w - 68, 107, x + 65, 69)
-    text(c, "PLANNING  /  0.30 s", 18, 157, 8, MUTED, BOLD)
-    text(c, "PER FRAME", 18, 45, 8, MUTED, BOLD)
-
-
-def pairing(c, w):
-    for i, label in enumerate(("ai143 / OBSERVED", "CURRENT RULE / INTENDED")):
-        x = 37 + i * (w / 2)
-        text(c, label, x + 81, 146, 9, RED if i == 0 else GREEN, BOLD, True)
-        for off, y, name, color in ((22, 42, "296", GREEN), (139, 42, "299", GREEN),
-                                     (22, 111, "297", RED), (139, 111, "298", RED)):
-            marker(c, x + off, y, name, color, 14)
-        arrow(c, x + 15, 58, x + 15, 95)
-        arrow(c, x + 29, 95, x + 29, 58, RED)
-        arrow(c, x + 146, 95, x + 146, 58, RED)
-        if i == 0:
-            arrow(c, x + 126, 52, x + 38, 101, RED, True)
-            text(c, "duplicate", x + 78, 87, 8, RED, FONT, True)
+def coverage(c, w):
+    rule(c, w / 2, 35, w / 2, 148)
+    for i, title in enumerate(("BOTH CHASE ONE", "BOTH ENEMIES COVERED")):
+        mid = (i + 0.5) * w / 2
+        left, right = mid - 56, mid + 56
+        text(c, title, mid, 147, 9, RED if i == 0 else GREEN, BOLD, True)
+        for x, label, friendly in ((left, "YOU", True), (right, "ALLY", True),
+                                   (left, "A", False), (right, "B", False)):
+            y = 53 if friendly else 111
+            marker(c, x, y, label, GREEN if friendly else RED, 14)
+        arrow(c, left, 68, left, 95)
+        if i:
+            arrow(c, right, 68, right, 95)
         else:
-            arrow(c, x + 132, 58, x + 132, 95)
-            text(c, "player claim", x + 52, 75, 8, GREEN)
-    rule(c, w / 2, 23, w / 2, 149)
-    text(c, "Arrows show intent. Dotted red is the unnecessary double-up.", 14, 14, 8, MUTED)
+            arrow(c, right - 14, 61, left + 13, 103, RED, True)
+            text(c, "Left free", right, 89, 8.5, RED, FONT, True)
+    text(c, "Top-down view: arrows show who intends to fight whom.", w / 2, 16, 9, MUTED, FONT, True)
 
 
-def decisions(c, w):
-    rows = [
-        ("01", "Protect an in-flight action", "Only an actual hold prevents a necessary retarget."),
-        ("02", "Check threat and existing coverage", "Necessary answers beat ordinary stickiness."),
-        ("03", "Rank eligible candidates, then arbitrate", "Tier, incumbent, grade, stable ID."),
-        ("04", "Publish a target or explicit HOLD", "Publish first; then movement and offense can use it."),
-    ]
-    for i, (num, title, desc) in enumerate(rows):
-        y = 135 - i * 39
-        marker(c, 25, y, num)
-        text(c, title, 43, y + 2, 10, INK, BOLD)
-        text(c, desc, 43, y - 11, 8.5, MUTED)
-        if i < len(rows) - 1:
-            arrow(c, 25, y - 10, 25, y - 28, MUTED)
-
-
-def movement(c, w):
+def line_movement(c, w):
     x0, x1 = 30, 294
-    for y, color, name in ((132, RED, "ENEMY FRONT"), (64, GREEN, "STAGING BAND"), (36, MUTED, "RECOVERY EDGE")):
+    for y, color, name in ((132, RED, "ENEMY FRONT"), (84, GREEN, "FRIENDLY FRONT"), (40, MUTED, "RECOVERY EDGE")):
         rule(c, x0, y, x1, y, color, 0.8)
         text(c, name, x1 + 17, y - 3, 9, color, BOLD)
     for x in (64, 125, 186, 247):
         marker(c, x, 132, color=RED, radius=7)
-        marker(c, x, 64, color=GREEN, radius=7)
-    arrow(c, 186, 77, 186, 110)
-    arrow(c, 204, 110, 204, 77, MUTED, True)
-    text(c, "dart", 161, 94, 8, GREEN)
-    text(c, "return", 211, 94, 8, MUTED)
-    rule(c, x1 + 10, 70, x1 + 10, 125, GREEN, 1.3)
-    text(c, "1.5-2x reach preference", x1 + 17, 96, 9, MUTED)
-    text(c, "Local lane limits apply in band and dart.", 27, 15, 8, MUTED)
+        marker(c, x, 57 if x == 186 else 84, color=GREEN, radius=7)
+    arrow(c, 186, 68, 186, 83)
+    text(c, "close", 195, 69, 8, GREEN)
+    text(c, "Neighbors stay in place", x1 + 17, 107, 9, MUTED)
+    text(c, "Move for range, alignment or pressure. No timed retreat.", 27, 15, 8, MUTED)
 
 
-def recovery(c, w):
-    for cx in (145, 392):
-        for x in (cx - 32, cx, cx + 32):
-            marker(c, x, 105, color=RED, radius=6)
-            marker(c, x, 77, radius=7)
-        rule(c, cx - 53, 77, cx + 53, 77, GREEN, 1)
-    text(c, "LOCAL FRONT A", 145, 138, 9, GREEN, BOLD, True)
-    text(c, "LOCAL FRONT B", 392, 138, 9, GREEN, BOLD, True)
-    marker(c, 57, 30, "S", GREEN, 11)
-    arrow(c, 69, 33, 103, 62, GREEN, True)
-    text(c, "Rejoin the edge, not the center of the team", 82, 25, 8.5, MUTED)
-    rule(c, 263, 60, 263, 127)
-    text(c, "Separate frames", 263, 49, 8, MUTED, FONT, True)
+def attack_defense(c, w):
+    gap = 32
+    bw = (w - 32 - 2 * gap) / 3
+    for y, color, row in (
+        (99, GREEN, (("Pick an opponent", "That's your target"), ("Close into reach", "Stay near allies"), ("Take the opening", "Attack your target"))),
+        (35, RED, (("See a real swing", "It can reach you"), ("Turn and block", "Even from the side"), ("Resume your fight", "Same target"))),
+    ):
+        for i, (title, subtitle) in enumerate(row):
+            x = 16 + i * (bw + gap)
+            box(c, x, y, bw, 42, title, subtitle)
+            if i < len(row) - 1:
+                arrow(c, x + bw + 4, y + 21, x + bw + gap - 4, y + 21, color)
+    text(c, "A defensive turn doesn't change who you mean to fight.", w / 2, 15, 9, MUTED, FONT, True)
 
 
-def actions(c, w):
-    box(c, 19, 105, 123, 39, "Published primary", "stable offensive intent")
-    box(c, 197, 105, 117, 39, "Temporary attack", "FSM-ready + accepted")
-    box(c, 369, 105, 124, 39, "Return / reassess", "hit, expiry, invalid")
-    arrow(c, 145, 125, 194, 125)
-    arrow(c, 317, 125, 367, 125)
-    box(c, 19, 28, 123, 39, "Direct or side threat", "no offensive retarget")
-    box(c, 197, 28, 117, 39, "Face / block", "free defensive look")
-    arrow(c, 145, 48, 194, 48, RED)
-    text(c, "Defense does not rewrite the matrix.", 329, 46, 9, MUTED)
+def facing(c, w):
+    for i, (title, sub, angle) in enumerate((
+        ("FREE LOOK", "Keep both in view", 112),
+        ("ATTACK", "Aim at your target", 90),
+        ("SIDE BLOCK", "Face the incoming swing", 141),
+    )):
+        mid = (i + 0.5) * w / 3
+        text(c, title, mid, 148, 9, GREEN, BOLD, True)
+        text(c, sub, mid, 22, 9, MUTED, FONT, True)
+        marker(c, mid, 53, "F", GREEN, 10)
+        marker(c, mid, 121, "A", RED, 10)
+        marker(c, mid - 52, 95, "B", RED, 10)
+        a = math.radians(angle)
+        arrow(c, mid + 12 * math.cos(a), 53 + 12 * math.sin(a),
+              mid + 52 * math.cos(a), 53 + 52 * math.sin(a), RED if i == 2 else GREEN)
+        if i == 0:
+            for end in (58, 155):
+                a = math.radians(end)
+                rule(c, mid + 12 * math.cos(a), 53 + 12 * math.sin(a),
+                     mid + 56 * math.cos(a), 53 + 56 * math.sin(a), MUTED, 0.6)
+    text(c, "F: fighter     A: committed opponent     B: nearby threat", w / 2, 8, 8, MUTED, FONT, True)
 
 
-def measurements(c, w):
-    text(c, "AI143  /  TEAM FOOTPRINT  /  PRE-FIX", 17, 154, 9, MUTED, BOLD)
-    for i, (label, width, depth) in enumerate((("12 s", 12, 5), ("30 s", 32, 34), ("60 s", 40, 63))):
-        x = 91 + i * 164
-        c.setStrokeColor(GREEN)
-        c.setFillColor(white)
-        c.rect(x - width * 0.7, 48, width * 1.4, depth * 1.25, fill=1)
-        text(c, label, x, 29, 10, INK, BOLD, True)
-        text(c, f"~{width} m wide x {depth} m deep", x, 14, 8.5, MUTED, FONT, True)
+def watch_for(c, w):
+    for i, (title, points) in enumerate((
+        ("THE LINE BENDS", ((-64, 64), (-32, 70), (0, 61), (32, 73), (64, 68))),
+        ("THE LINE BREAKS", ((-63, 83), (-19, 42), (10, 100), (37, 54), (70, 91))),
+    )):
+        mid = (i + 0.5) * w / 2
+        text(c, title, mid, 149, 9, GREEN if not i else RED, BOLD, True)
+        if not i:
+            for (x, y), (xx, yy) in zip(points, points[1:]):
+                rule(c, mid + x, y, mid + xx, yy, GREEN, 1)
+        for x, y in points:
+            marker(c, mid + x, y)
+        for x in (-64, -32, 0, 32, 64):
+            marker(c, mid + x, 112, color=RED, radius=7)
+    rule(c, w / 2, 40, w / 2, 148)
+    text(c, "The front can shift without losing contact between neighbors.", w / 2, 16, 9, MUTED, FONT, True)
 
 
-FIGURES = {f.__name__: f for f in (overview, pipeline, pairing, decisions, movement, recovery, actions, measurements)}
-BODY = ParagraphStyle("body", fontName=FONT, fontSize=11.25, leading=15.7, textColor=INK)
-SUB = ParagraphStyle("sub", fontName=BOLD, fontSize=12, leading=15, textColor=GREEN)
+FIGURES = {f.__name__: f for f in (overview, coverage, line_movement, attack_defense, facing, watch_for)}
+BODY = ParagraphStyle("body", fontName=FONT, fontSize=14, leading=20.5, textColor=INK)
+SUB = ParagraphStyle("sub", fontName=BOLD, fontSize=14, leading=19, textColor=GREEN)
 
 
 def rich(md):
@@ -214,8 +197,6 @@ def rich(md):
 
 def render(source, output):
     markdown = source.read_text(encoding="utf-8")
-    build = re.search(r"Debug build `([a-f0-9]+)`", markdown)
-    stamp = f"   /   BUILD {build[1]}" if build else ""
     parts = re.split(r"^## ", markdown, flags=re.M)
     pages = parts[1:]
     c = canvas.Canvas(str(output), pagesize=A4, pageCompression=1)
@@ -234,7 +215,7 @@ def render(source, output):
         text(c, section, W - M - 20, H - 43, 9, GREEN, BOLD)
         if number == 1:
             text(c, "CombatAI Group Fight", M, H - 99, 37, INK, TITLE)
-            text(c, "CURRENT DESIGN   /   POST-AI143" + stamp, M, H - 123, 9.5, GREEN, BOLD)
+            text(c, "A PLAYER'S GUIDE TO THE CURRENT DESIGN", M, H - 123, 9.5, GREEN, BOLD)
             y = H - 147
         else:
             title_size = min(29, 29 * (W - 2 * M) / pdfmetrics.stringWidth(title, TITLE, 29))
@@ -272,7 +253,7 @@ def render(source, output):
         if y < 53:
             raise ValueError(f"Page {number} overflows footer: bottom at {y:.0f}")
         rule(c, M, 43, W - M, 43)
-        text(c, "EXAMPLEMOD   /   DESIGN SNAPSHOT   /   IN-GAME VALIDATION PENDING", M, 26, 8, MUTED, BOLD)
+        text(c, "COMBATAI   /   PLAYER GUIDE", M, 26, 8, MUTED, BOLD)
         text(c, f"{number:02d} / {len(pages):02d}", W - M - 42, 26, 8, MUTED, BOLD)
         c.showPage()
     c.save()

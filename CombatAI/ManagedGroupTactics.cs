@@ -6,6 +6,10 @@ namespace CombatAI
     // Engine-free perception/geometry shared by target selection and movement.
     internal static class ManagedGroupTactics
     {
+        internal const float RecoveryStop = 0.6f;
+        private const float RejoinExit = 3.5f;
+        private const float RejoinEnter = 6f;
+
         internal readonly struct Point
         {
             public readonly float X, Y;
@@ -74,34 +78,109 @@ namespace CombatAI
         {
             public readonly bool HasAllies, Contact, Rejoining;
             public readonly int Group, Members, Left, Right;
-            public readonly Point Forward;
+            public readonly Point Forward, RecoveryGoal;
             public readonly float Depth, Side, NearestAlly;
             public Frame(int group, int members, int left, int right, Point forward,
-                float depth, float side, float nearestAlly, bool contact, bool rejoining)
+                float depth, float side, float nearestAlly, bool contact, bool rejoining, Point recoveryGoal)
             {
                 Group = group; Members = members; Left = left; Right = right; Forward = forward;
                 Depth = depth; Side = side; NearestAlly = nearestAlly;
                 HasAllies = members > 1; Contact = contact; Rejoining = rejoining;
+                RecoveryGoal = recoveryGoal;
             }
             public Point Lateral => new Point(-Forward.Y, Forward.X);
 
             // Current neighbours define a moving interval, never a reserved slot.
-            public Point Constrain(Point goal, bool dart, bool actionInFlight = false)
+            public Point Constrain(Point goal)
             {
-                if (!HasAllies || actionInFlight || (!Contact && !Rejoining)) return goal;
-                float d = Rejoining ? Depth - 0.8f
-                    : Clamp(Point.Dot(goal, Forward), Depth - 1.2f, Depth + (dart ? 1.8f : 0.6f));
-                float s = Rejoining ? Side : Clamp(Point.Dot(goal, Lateral), Side - 0.65f, Side + 0.65f);
+                if (!HasAllies || !Contact || Rejoining) return goal;
+                float d = Clamp(Point.Dot(goal, Forward), Depth - 1.2f, Depth + 1.8f);
+                float s = Clamp(Point.Dot(goal, Lateral), Side - 0.65f, Side + 0.65f);
                 return Forward * d + Lateral * s;
             }
 
-            public bool AllowsTarget(Point target, float reach, bool immediateThreat)
+            // Relax the lane only as much as needed to preserve the contact radius.
+            public Point ContactGoal(Point goal, Point target, float radius)
             {
-                if (immediateThreat || !HasAllies || !Contact) return true;
-                float targetDepth = Point.Dot(target, Forward);
-                return !Rejoining && targetDepth <= Depth + 4.5f + reach && targetDepth >= Depth - 2.5f - reach
-                    && Math.Abs(Point.Dot(target, Lateral) - Side) <= 2f + reach;
+                if (!HasAllies || !Contact || Rejoining) return goal;
+                return Within(Constrain(goal), target, radius);
             }
+
+            // A group contact is not a reason to revoke the rest of the line's
+            // targets. Only a genuinely separated fighter needs to regroup.
+            public bool ShouldRecover(bool hasUrgentMatchup) => Rejoining && !hasUrgentMatchup;
+
+            public Point Advance(Point position, Point towardEnemy, float step)
+            {
+                Point direction = towardEnemy.Unit;
+                if (!HasAllies || Rejoining || Point.Dot(direction, Forward) <= 0f)
+                    return position + direction * step;
+                Point goal = position + direction * step;
+                float side = Point.Dot(goal, Lateral);
+                // Match the lane gradually and never pull the front backward.
+                float lateralStep = Clamp(Side - side, -step * 0.35f, step * 0.35f);
+                return goal + Lateral * lateralStep;
+            }
+
+            public Point FightGoal(Point position, Point target, float reach, bool needsSpace)
+            {
+                Point offset = target - position;
+                float distance = offset.Length;
+                if (distance < 0.01f) return position;
+                if (needsSpace && distance < reach * 0.85f)
+                {
+                    Point back = target - offset.Unit * (reach * 1.15f);
+                    if (!HasAllies || Rejoining || Point.Dot(position, Forward) > Depth - 0.65f)
+                        return back;
+                }
+                if (distance > reach)
+                {
+                    Point goal = ContactGoal(target - offset.Unit * (reach * 0.7f), target, reach * 0.74f);
+                    // A lane on the other side of the enemy is not a route through them.
+                    if (Point.Dot(goal - target, offset) >= 0f)
+                        goal = target - offset.Unit * (reach * 0.7f);
+                    return goal;
+                }
+                if (!HasAllies || Rejoining) return position;
+
+                // In reach, only repair meaningful drift. Do not
+                // orbit or step out just because a periodic timer fired.
+                float sideError = Side - Point.Dot(position, Lateral);
+                float depthError = Depth - Point.Dot(position, Forward);
+                float lateral = Math.Abs(sideError) > 0.9f ? Clamp(sideError, -0.55f, 0.55f) : 0f;
+                float forward = Math.Abs(depthError) > 1.2f ? Clamp(depthError, -0.3f, 0.3f) : 0f;
+                Point align = position + Lateral * lateral + Forward * forward;
+                return (align - target).Length <= reach ? align : position;
+            }
+        }
+
+        internal static bool CanGuard(bool releasing, bool ready, bool committedToDefender,
+            float defenderDot, float attackerDot, float distance, float reach)
+            => defenderDot >= 0.5f && distance <= reach + 0.25f
+                && ((committedToDefender && (ready || releasing) && attackerDot >= 0.35f)
+                    || (releasing && attackerDot >= 0.86f));
+
+        internal static float LocalMatchupRange(float reach) => Math.Max(3.25f, 2f * reach);
+
+        internal static Point CombatFacing(Point target, Point front, Point pressure, Point guard,
+            bool attacking, bool closingIn)
+        {
+            if (attacking) return target;
+            if (guard.Length > 0.001f) return guard;
+            if (closingIn && target.Length > 0.001f)
+            {
+                // Keep the opponent inside the strict attack-start cone even
+                // when the line or a secondary threat is well off to one side.
+                Point aim = target.Unit;
+                Point scan = pressure.Length > 0.001f ? pressure : front;
+                Point across = new Point(-aim.Y, aim.X);
+                float side = Point.Dot(across, scan);
+                return (aim + across * Clamp(side, -0.55f, 0.55f)).Unit;
+            }
+            if (pressure.Length > 0.001f)
+                return front.Length > 0.001f && Point.Dot(front, pressure) > 0f
+                    ? (front + pressure).Unit : pressure;
+            return front.Length > 0.001f ? front : target;
         }
 
         internal sealed class Frontline
@@ -205,12 +284,18 @@ namespace CombatAI
                     foreach (Body self in own)
                     {
                         float nearest = float.MaxValue;
+                        Point nearestAlly = self.Position;
                         Body? left = null, right = null;
                         float ownSide = Point.Dot(self.Position, lateral), leftSide = float.MinValue, rightSide = float.MaxValue;
                         foreach (Body ally in friends)
                         {
                             if (ally.Id == self.Id) continue;
-                            nearest = Math.Min(nearest, (ally.Position - self.Position).Length);
+                            float distance = (ally.Position - self.Position).Length;
+                            if (distance < nearest)
+                            {
+                                nearest = distance;
+                                nearestAlly = ally.Position;
+                            }
                             float s = Point.Dot(ally.Position, lateral);
                             bool before = s < ownSide || (s == ownSide && ally.Id < self.Id);
                             if (before && s > leftSide) { left = ally; leftSide = s; }
@@ -219,11 +304,14 @@ namespace CombatAI
                         float side = left.HasValue && right.HasValue ? (leftSide + rightSide) * 0.5f
                             : left.HasValue ? leftSide + 1.15f : right.HasValue ? rightSide - 1.15f : ownSide;
                         bool returning = _rejoining.Contains(self.Id);
-                        returning = nearest < float.MaxValue && nearest > (returning ? 3.5f : 6f);
+                        returning = nearest < float.MaxValue && nearest > (returning ? RejoinExit : RejoinEnter);
                         if (returning) _rejoining.Add(self.Id); else _rejoining.Remove(self.Id);
                         int count = friends.Count + (friends.Exists(b => b.Id == self.Id) ? 0 : 1);
+                        Point recovery = forward * (depth - 0.8f) + lateral * side;
+                        // Leave a margin inside the exit radius even at the movement stop tolerance.
+                        if (returning) recovery = Within(recovery, nearestAlly, RejoinExit - RecoveryStop - 0.1f);
                         Frames[self.Id] = new Frame(friends[0].Id, count, left?.Id ?? -1, right?.Id ?? -1,
-                            forward, depth, side, nearest, contact, returning);
+                            forward, depth, side, nearest, contact, returning, recovery);
                         _axes[self.Id] = forward; _contacts[self.Id] = contact;
                     }
                 }
@@ -245,5 +333,12 @@ namespace CombatAI
             foreach (int id in gone) map.Remove(id);
         }
         private static float Clamp(float value, float min, float max) => Math.Max(min, Math.Min(max, value));
+
+        private static Point Within(Point point, Point centre, float radius)
+        {
+            Point offset = point - centre;
+            float distance = offset.Length;
+            return distance > radius ? centre + offset * (radius / distance) : point;
+        }
     }
 }

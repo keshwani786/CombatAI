@@ -9,14 +9,14 @@
 ### The three decisions
 
 - **Coverage:** Who is already fighting whom? Keep a viable primary, answer a real threat, and avoid joining an ally's fight while another opponent is free.
-- **Position:** Where is the local front? Advance with nearby allies, stage around 1.5-2x weapon reach, and move toward the front again after a dart or separation.
+- **Position:** Where is the local front? Advance with nearby allies, close into reach without circling, and hold or realign next to teammates once engaged.
 - **Action:** What can I do right now? The duel brain chooses blocks, counters and strikes; it does not choose a new offensive target by itself.
 
 ### Scope and status
 
 - **Implemented:** Managed arena Group Fight and qualifying foot-melee field Charge. The default suggestion/commitment path and native-shaped movement are covered here; legacy and fixed-target test modes use different selection rules.
-- **Verified off-game:** 32 commitment and geometry regressions pass. Debug build `9f34238e` deploys `CombatAI.dll` into `Modules/BCCrBridge/bin/Win64_Shipping_Client/` with zero errors and four existing unreachable-code warnings.
-- **Not verified in-game:** The post-ai143 build has not demonstrated a maintained line or the corrected 2v2 opening in Bannerlord. The diagrams are the intended behavior of the current code, not screenshots or success claims.
+- **Verified off-game:** 42 regressions cover commitment, frontal approach, local relief, close movement, rejoin, guard eligibility and facing priority. Debug build `fc154341` deploys with zero errors and four existing unreachable-code warnings.
+- **Not verified in-game:** ai144 and ai145 were recorded on the previous build and show repeated loss of contact in 20v20. This revision has not been tested in Bannerlord. The diagrams describe intended behavior.
 
 ## 02 | Who owns what
 
@@ -56,9 +56,11 @@ At pass 29 (8.60 s), `#298` was **1.9 m** from `#299`, validated and marked `inc
 ### What wins and why
 
 - **Present threat:** Incoming intent or a recent hit inside `max(3.25 m, 2 x reach)` is highest priority. The engaged incumbent can retain a 1 m exit margin. A real nearby threat may be answered even when someone else covers it.
+- **Local relief:** A fighter not tied up in contact can cover an unclaimed attacker in a nearby 2v1 without the distant help timer. A player focus contributes pressure within its 6 m inference radius. Another teammate's reservation prevents duplicate relief.
 - **Approaching threat:** A non-engaged fighter favors an incoming enemy on a comparable route: distance up to `max(8 m, 1.35 x nearest candidate distance + 2 m)`, ignoring candidates claimed from outside the managed team. That is a preference, not a mutual lock. It obeys the share cap and ordinary switching confirmation.
 - **Ordinary coverage:** Help an ally under sustained 2+ pressure, then favor useful free coverage or a viable incumbent. Free coverage has a near tier; lower-grade fallbacks can still start a long advance. Within a tier prefer the incumbent, then grade and stable ID. Grades cannot jump tiers.
-- **Retain or peel:** A real ongoing action stays locked. Ordinary retention uses a 1.2 s write hold and contact hysteresis, but it cannot hide a nearby unanswered threat, an externally covered incumbent, or a target outside the local front. Ordinary upgrades need 0.9 s of intent; an excess attacker can peel without waiting when coverage is preserved.
+- **First contact:** An unassigned fighter with an uncovered, path-valid matchup in front prefers it over distant approach intent. The planner publishes the commitment; a defensive fallback is not an attack target. Once a fighter is ready to strike at the front, another enemy's targeting intent alone cannot peel it away.
+- **Retain or peel:** Existing actions stay locked. A nearby unanswered threat, uncovered relief opportunity, or outside coverage can bypass ordinary retention. Frontage is a preference, not permission to erase valid commitments. Ordinary upgrades still need 0.9 s of intent.
 
 Arbitration reserves live AI commitments, outside claims and temporary primaries. Ordinary sharing caps at two. If no legitimate suggestion remains, explicit **HOLD** releases offensive ownership and leaves the fighter available to support and defend.
 
@@ -69,12 +71,12 @@ Arbitration reserves live AI commitments, outside claims and temporary primaries
 ### Advance and stage
 
 - **Advance:** Blend intercept direction with local group forward. Slow leaders, spread laterally by current rank, and maintain a formation weight near contact. The arena advance cap is 14 m per local group; the field is not squeezed into that cap.
-- **Front / band:** At the close gate (3x reach) use the target-relative standoff goal. Band radius starts at 1.75x reach and widens to 2x against an active swing. The nearby friendly line constrains the resulting goal before wall/body avoidance. The band is a desired range, not a physical guarantee when frontage, obstacles or threats conflict.
-- **Dart:** A normal opening waits 0.8-2.0 s before stepping in. An accepted temporary opportunity or an existing swing can skip the wait. The smaller strike radius is reach-scaled; dart gets more forward room than band, but uses the same lateral corridor. Timer-based exit is no earlier than 2.2 s and waits for Approach.
+- **Front:** First contact anywhere along the group does not reverse the rest of the line. Fighters outside the close gate (3x reach) keep closing with a limited lane correction.
+- **Fight:** Step into reach, then hold unless a small correction can improve shoulder alignment without losing reach. Make room under visible close pressure only if it does not pull the fighter behind the line. No random orbit or timed retreat to a fixed range.
 
 ### What actually holds the line
 
-The close corridor constrains **both** staging and dart goals relative to nearby allies. This is not a larger orbit angle, and it is not a second movement command. The existing angle candidates, wall probes and clearance writer still execute. A committed swing is never steered to make the line look tidy.
+The nearby line guides the closing step but yields if it would strand the fighter out of range or send it through the opponent. While an attack is in flight, the line does not issue a new closing or alignment step. The same wall/body avoidance remains in use. The 1.5-2x range idea is not a mandatory cycle; fighters move for position, reach, or pressure.
 
 ## 06 | Local groups and recovery
 
@@ -84,11 +86,13 @@ The close corridor constrains **both** staging and dart goals relative to nearby
 
 - Link nearby same-team managed foot fighters and the player within 7 m. Major disconnected groups get separate axes and depths. Other targetable enemies can influence the front without becoming members of a friendly charge group.
 - The forward axis is directed toward the nearby enemy group before contact. Keep the prior axis once local contact starts (6 m enter / 8 m exit), so two overlapping groups do not suddenly reverse their line. Lateral is perpendicular to forward; depth uses the median friendly projection.
-- Immediate left and right neighbors define a lateral reference; an edge fighter uses a 1.15 m offset from its neighbor. Ordinary contact clips the goal to about +/-0.65 m laterally and to a bounded depth interval (1.2 m back, 0.6 m forward in band, 1.8 m forward for a dart). These are moving constraints, never assigned positions.
+- Immediate left and right neighbors define a lateral reference; an edge fighter uses a 1.15 m offset. The lane is relative and yields to strike reach. Local correction has a dead zone so minor spacing changes do not create constant movement.
 
 ### Rejoin without dropping defense
 
-Beyond 6 m from the closest ally, rejoin along a nearby group edge; exit inside 3.5 m. An isolated fighter prefers a nearby larger group and is reluctant to change anchors. In contact, an ordinary pursuit outside the front is rejected or converted to a recovery move. A nearby threat is still eligible; an existing swing can finish. Targetless fighters use the existing behind-ally support goal when not rejoining.
+Beyond 6 m from the closest ally, rejoin at a nearby group edge, facing nearby pressure while moving away if needed. The destination is at most 2.8 m from the nearest ally, so the 0.6 m stop tolerance fits inside the 3.5 m rejoin exit. Rejoin no longer revokes the offensive assignment.
+
+A separated fighter can answer a validated, comparably close incoming opponent without first reaching the allied line. It follows that matchup rather than steering on the distant ally's frame, including after the ally makes contact. Nearby threats and existing swings still take precedence over regrouping. Targetless fighters use the existing behind-ally support goal when not rejoining.
 
 ## 07 | Attack, defense, and temporary commitment
 
@@ -98,13 +102,14 @@ Beyond 6 m from the closest ally, rejoin along a nearby group edge; exit inside 
 
 - To start a new managed attack, the FSM must have the **published live target**, an opening under its normal timing/range/view gates, and no active return-to-line restriction. The group wrapper advances the brain clock once; the nested duel FSM does not advance it again.
 - HOLD and recovery can block and finish a committed action, but cannot start an opportunistic fallback attack. In managed scope dodge is reserved for player kicks, not weapon swings.
-- Free facing remains allowed. Near a fight the matrix opponent is the ordinary aim reference, and a side attack can trigger defensive facing and a block without replacing the offensive commitment.
+- Outside an attack, use free facing for the front and nearby threats. Keep the committed opponent inside the attack-start cone while closing in. From windup through release, steer directly at the published target; when the attack ends, resume free facing. A block can temporarily face the attacker without changing commitment.
+- Intent and held windups do not veto an attack by themselves. A visible, in-reach release can be blocked without retargeting; a release not aimed by intent must be closely aligned to count. Managed group feint block-taps are disabled; duel and spar keep their existing behavior.
 
 ### Temporary opportunity
 
-At engagement distance, a blocking primary can justify a short switch to an unblocked, in-view alternate inside 1.1x strike reach. The FSM must actually be ready. The planner checks frontage and availability, and reserves the primary throughout. A pending proposal changes neither movement nor the timer until the matrix publishes it.
+At engagement distance, a blocking primary can justify a short switch to an unblocked, in-view alternate inside 1.1x strike reach. The FSM must actually be ready. The planner checks path-validated options and availability, and reserves the primary throughout. A pending proposal changes neither movement nor the timer until the matrix publishes it.
 
-The accepted attack window is 2.5 s. On hit, expiry or invalid target it completes an existing action before returning if the primary is still usable. Fresh threat/coverage/line conflicts can invalidate an unheld diversion. Normal cooldown is 4 s after a hit or 6 s otherwise. Ordinary target changes and returns do not themselves trigger an immediate dart.
+The accepted attack window is 2.5 s. On hit, expiry or invalid target it completes an existing action before returning if the primary is still usable. Fresh threats or coverage can invalidate an unheld diversion. Normal cooldown is 4 s after a hit or 6 s otherwise. Switching targets does not start a movement cycle.
 
 ## 08 | Evidence and acceptance
 
@@ -112,12 +117,12 @@ The accepted attack window is 2.5 s. On hit, expiry or invalid target it complet
 
 ### What is known
 
-The chart is **before this fix**, from the ai143 20v20. Around 12 s both sides still look line-shaped. By 60 s they occupy broad, deep footprints while enemies remain close to each other. That is consistent with isolated fights, not a maintained frontline.
+The chart is from ai143. In the later ai144 and ai145 tests, a different failure appeared: shared contact rejected path-valid targets, entire ranks released assignments, and support movement broke the advance. In ai145 pass 34, multiple fighters had 18 valid paths and no eligible suggestion. The fix separates movement preference from target validity.
 
 ### How to prove the new build
 
 - **2v2:** Repeat both openings and play your fight normally. Look for `[MCCOVER]` on your opponent, then `[COMMIT]` on the other enemy when it threatens your ally. Check `[MCPUB]` to distinguish a proposal from a published target. A legitimate swing already in flight should complete first.
-- **20v20:** Check line shape at first contact and at +10, +30 and +60 s. Compare friendly depth and nearest-ally distance with ai143; watch `[MCFRONT]` and `[NMOVE]` for return paths. Check that recovery does not suppress necessary defense or cause passive stalemates.
+- **20v20:** At first contact, check that free fighters commit, close, and swing rather than stand and track threats. At +10, +30 and +60 s, check whether a recognizable front still holds during exchanges. Watch `[MCFRONT]`, `[MCPUB]` and `[NMOVE]`.
 - **Other cases:** Check 6v6, a deliberate separation, a player look-away, and duel/spar smoke tests. Review `[TEMP]` through `[TEMP-END]` separately from normal swings; confirm no HOLD agent starts an uncommitted attack.
 
 The prior default legacy-planner suite still has a documented baseline crossed-pair failure. The `-- suggest` suite covers the active path; green tests do not measure actual formation quality, shield blocks, or large field battles.
@@ -129,7 +134,7 @@ The prior default legacy-planner suite still has a documented baseline crossed-p
 - `ManagedChargeTargeting.cs`: mission sampling, player focus integration, pressure and candidates, path validation, `_owned` publication, `[MCCOVER]` and `[MCFRONT]`.
 - `ManagedGroupTactics.cs`: engine-free focus, proximity groups, persistent forward axis, local depth/lateral interval, and rejoin geometry.
 - `ManagedSuggestCommit.cs`: threat precedence, claim arbitration, retention, HOLD and temporary lifecycle. `ManagedChargeTargetPlanner.cs` supplies candidate data, grade/validation helpers and the legacy algorithm.
-- `CombatAiOverrideComponent.GroupFight.cs`: uses local front and live matrix target for advance, band, dart, recovery and support; logs `[NMOVE]` / `[TACT]`.
+- `CombatAiOverrideComponent.GroupFight.cs`: uses local front and live matrix target for advance, close, hold, align, retreat under pressure, and rejoin; logs `[NMOVE]` / `[TACT]`.
 - `CombatAiOverrideComponent.GroupTarget.cs`, `.Brain.cs`, and the root component: defender counts, FSM timing, attack gating and target-free defense. `AgentClearance.cs` retains wall, body, path and stuck handling.
 - `tools/ManagedChargePlannerTest`: deterministic checks on linked production sources. Run `dotnet run --project tools/ManagedChargePlannerTest -- suggest`.
 

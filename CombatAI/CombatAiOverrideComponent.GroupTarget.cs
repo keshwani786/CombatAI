@@ -185,9 +185,13 @@ namespace CombatAI
             _gfNearest = null;
             _gfNearestDist = float.MaxValue;
             _gfLookScan.Clear();
+            bool managed = ManagedChargeTargeting.AgentInManagedScope(Agent, m);
+            bool managedArena = managed && ManagedChargeTargeting.ArenaActive(m);
             foreach (Agent e in m.Agents)
             {
-                if (!CombatLive(e) || e == Agent || e.IsMainAgent || !Agent.IsEnemyOf(e))
+                if (!CombatLive(e) || e == Agent || (e.IsMainAgent && !managed) || !Agent.IsEnemyOf(e))
+                    continue;
+                if (managedArena && !e.IsMainAgent && !CombatAiState.ArenaRoster.Contains(e.Index))
                     continue;
                 float d = (e.Position.AsVec2 - Agent.Position.AsVec2).Length;
                 if (d < _gfNearestDist) { _gfNearestDist = d; _gfNearest = e; }

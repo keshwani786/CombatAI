@@ -153,6 +153,7 @@ namespace CombatAI
             public int Id;
             public int Team;
             public float Reach;
+            public float ApproachRange;
             public bool Held;
             public bool PendingWrite, InAttack, BackLine;
             public string HeldReason;
@@ -162,6 +163,9 @@ namespace CombatAI
             public readonly List<ManagedChargeTargetPlanner.Candidate> Raw = new List<ManagedChargeTargetPlanner.Candidate>();
             public readonly List<ManagedChargeTargetPlanner.Candidate> Options = new List<ManagedChargeTargetPlanner.Candidate>();
             public readonly HashSet<int> Validated = new HashSet<int>();
+
+            public bool AllowsIncomingApproach(int target, float distance)
+                => distance <= ApproachRange && Validated.Contains(target);
         }
 
         internal ManagedChargeTargeting() => _active = this;
@@ -206,13 +210,23 @@ namespace CombatAI
                     && _active._recentHits.TryGetValue(actor, out var hit) && hit.Attacker == enemy
                     && actor.Mission.CurrentTime - hit.Time <= RecentHitSeconds));
 
+        internal static bool HasIncomingApproach(Agent actor, Agent enemy, float distance)
+            => CombatAiState.ManagedSuggestCommit && IsTargeting(enemy, actor)
+                && _active._lastSnapshots.TryGetValue(actor.Index, out ActorSnapshot snapshot)
+                && snapshot.Agent == actor && snapshot.AllowsIncomingApproach(enemy.Index, distance);
+
+        internal static bool IsCoveringAlly(Agent actor, Agent enemy)
+            => TryGetGroupFrame(actor, out _) && _active._lastSnapshots.TryGetValue(actor.Index, out ActorSnapshot snapshot)
+                && snapshot.Options.Exists(c => c.Id == enemy.Index && ManagedSuggestCommit.IsCloseRelief(c));
+
         internal static bool TryGetGroupIntent(Agent source, out Agent target)
         {
             target = null;
-            if (source == null || _active?._frameMission == null || source.Mission != _active._frameMission
-                || source.Mission.CurrentTime - _active._frameAt > 1f) return false;
+            if (source?.Mission == null || _active == null) return false;
             if (AgentInManagedScope(source, source.Mission))
                 return TryGetMatrixTarget(source, out target);
+            if (source.Mission != _active._frameMission || source.Mission.CurrentTime - _active._frameAt > 1f)
+                return false;
             return _active._sampledIntents.TryGetValue(source, out target) && target.IsActive() && target.Health > 0f;
         }
 
@@ -720,6 +734,11 @@ namespace CombatAI
             int pathQueries = fixedTargets ? 0 : ValidateCandidates(ordered, agentById, now, arena);
             _lastSnapshots = snapshots;
             Dictionary<int, Dictionary<int, int>> externalByTeam = ExternalClaims(mission, targets, snapshots);
+            foreach (ActorSnapshot snapshot in ordered)
+            {
+                externalByTeam.TryGetValue(snapshot.Team, out Dictionary<int, int> external);
+                snapshot.ApproachRange = ManagedSuggestCommit.IncomingApproachRange(snapshot.Options, external);
+            }
 
             var allPublications = new List<Publication>();
             var desiredByActor = new Dictionary<int, int>();
@@ -735,12 +754,7 @@ namespace CombatAI
                 CanAttack = (actorId, targetId) => agentById.TryGetValue(actorId, out Agent actor)
                     && agentById.TryGetValue(targetId, out Agent victim)
                     && mission.GetMissionBehavior<CombatAiMissionBehavior>()?.CanTakeTemporaryAttack(actor, victim) == true,
-                CanPursue = (actorId, targetId) => !CombatAiState.ManagedNativeMarch
-                    || !snapshots.TryGetValue(actorId, out ActorSnapshot actor)
-                    || !agentById.TryGetValue(targetId, out Agent victim)
-                    || !_frontline.Frames.TryGetValue(actorId, out ManagedGroupTactics.Frame frame)
-                    || frame.AllowsTarget(new ManagedGroupTactics.Point(samples[victim].Position.x, samples[victim].Position.y),
-                        actor.Reach, immediateThreat: false),
+                AtFrontContact = id => _frontline.Frames.TryGetValue(id, out var frame) && frame.Contact,
                 Log = line => { if (McLog.Mode >= 1) McLog.Emit(line); }
             };
             foreach (KeyValuePair<int, List<ActorSnapshot>> teamPair in teams)
@@ -1680,8 +1694,9 @@ namespace CombatAI
                     || !attacker.IsHuman || attacker.HasMount || !attacker.IsEnemyOf(victim)
                     || (arena && (!CombatAiState.ArenaRoster.Contains(attacker.Index)
                         || !CombatAiState.ArenaRoster.Contains(victim.Index)))) continue;
+                float radius = attacker.IsMainAgent ? 6f : NearbyMeters;
                 if ((samples[attacker].Position.AsVec2 - target.Position.AsVec2).LengthSquared
-                    > NearbyMeters * NearbyMeters) continue;
+                    > radius * radius) continue;
                 WeaponInfo weapon = attacker.GetWieldedWeaponInfo(Agent.HandIndex.MainHand);
                 if (!weapon.IsValid || !weapon.IsMeleeWeapon || weapon.IsRangedWeapon) continue;
                 closeMelee.Add(attacker);

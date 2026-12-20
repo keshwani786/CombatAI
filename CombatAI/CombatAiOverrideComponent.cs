@@ -1616,9 +1616,12 @@ namespace CombatAI
             if (_dodgeCooldown > 0f)
                 _dodgeCooldown -= dt;
 
+            bool managedGroup = ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission);
             Agent.ActionStage pStage = target.GetCurrentActionStage(1);
             // group fight: an enemy swinging/feinting at SOMEONE ELSE is not our business
-            if (GroupUpDownOnly && !GroupAimedAtMe(target))
+            if (managedGroup ? IsSwingStage(pStage) && !ManagedGuardThreat(target,
+                    pStage != Agent.ActionStage.AttackRelease, pStage == Agent.ActionStage.AttackRelease)
+                : GroupUpDownOnly && !GroupAimedAtMe(target))
                 pStage = Agent.ActionStage.None;
             bool pInAttack = pStage == Agent.ActionStage.AttackReady
                 || pStage == Agent.ActionStage.AttackQuickReady
@@ -1768,7 +1771,7 @@ namespace CombatAI
             // DEFENSE BRAIN (Session 47): S1 hold-reaction + S2 feint-read run
             // every frame vs the player; they raise early guards through the
             // existing committed-block machinery below, or start a counter.
-            if (BrainVs(target) && !CombatAiState.EvadeMode && ManagedAttackCommitted(target)
+            if ((!managedGroup || pInAttack) && BrainVs(target) && !CombatAiState.EvadeMode && ManagedAttackCommitted(target)
                 && BrainTick(target, dt, pStage, ownStage, flatDist))
                 return _attackDir;
             // Spar defender with the lock on the AI attacker: consume feint
@@ -2035,9 +2038,13 @@ namespace CombatAI
                     // Cav: release-only defense -- a brain-armed held guard
                     // is emitted only when the attack is actually coming
                     // (release edge or a live couch, which has no edge).
-                    if (InThreatReach(target)
+                    if ((!managedGroup || pStage == Agent.ActionStage.AttackRelease) && InThreatReach(target)
                         && (!_cavDriving || pStage == Agent.ActionStage.AttackRelease || target.IsDoingPassiveAttack))
+                    {
+                        if (managedGroup && _duelState == DuelState.Windup)
+                            EnterApproach(false);
                         return _defCommitFlag;
+                    }
                 }
             }
             else if (_defCommitState == 1 && !_cavDriving
@@ -2054,12 +2061,14 @@ namespace CombatAI
                 // is dropped so the normal reaction race below gets to run --
                 // a surprise attack should be HARD to block, not impossible.
                 bool liveReadOk = !target.IsMainAgent || PlayerCombatModel.Expectation >= ExpectCommitGate;
-                if (liveReadOk && ((pReady && _playerReadyElapsed >= _defCommitAt) || pRelease))
+                if (liveReadOk && ((!managedGroup && pReady && _playerReadyElapsed >= _defCommitAt) || pRelease))
                 {
                     _defCommitState = 2;
                     _blockedTheirSwing = pRelease;
                     if (target.IsMainAgent)
                         PlayerCombatModel.MarkDefense(PlayerCombatModel.DefCommitBlock);
+                    if (managedGroup && _duelState == DuelState.Windup)
+                        EnterApproach(false);
                     return _defCommitFlag;
                 }
                 if (pRelease && !liveReadOk)
@@ -2152,7 +2161,7 @@ namespace CombatAI
             //     engagement map already knows who's attacking us, so a
             //     threat counts only if it's aimed AT us (lock or
             //     assignment), in reach, and releasing.
-            Agent sideThreat = _useAssignedThreats
+            Agent sideThreat = managedGroup ? FindSparThreat(target) : _useAssignedThreats
                 ? FindAssignedReleaser(target)
                 : (_sparThreats
                     ? FindSparThreat(target)
@@ -2215,6 +2224,8 @@ namespace CombatAI
                         || (GfMoveClass(sideThreat) == PlayerCombatModel.MvHold
                             && DuelRng.NextDouble() < HoldFallMisreadShare)))
                 {
+                    if (managedGroup)
+                        _managedGuardFacing = FlatUnit(sideThreat.Position.AsVec2 - Agent.Position.AsVec2);
                     return GroupMisreadLine(def);
                 }
                 if (sideOk)
@@ -2223,13 +2234,15 @@ namespace CombatAI
                     // for the block so it visibly turns instead of a physics-only
                     // invisible-sword block. Session 62 rig: NEVER retarget for
                     // a block -- the primary keeps the lock/body.
-                    if (!_rigDriving)
+                    if (!_rigDriving && !managedGroup)
                     {
                         EnsureTargetAgent(sideThreat);
                         _lastThreat = sideThreat;
                         _defendTargetHold = DefendTargetHoldSeconds;
                     }
                     _freeStance = false;
+                    if (managedGroup)
+                        _managedGuardFacing = FlatUnit(sideThreat.Position.AsVec2 - Agent.Position.AsVec2);
                     if (sideThreat.IsMainAgent)
                         PlayerCombatModel.MarkDefense(PlayerCombatModel.DefReactBlock);
                     if (_duelState == DuelState.Windup)
@@ -3529,9 +3542,10 @@ namespace CombatAI
         // Group fights allow at most two feint redirects per swing, then refuse --
         // a third in a crowded fight is how a fighter eats a neighbour's swing.
         private const int MaxGroupFeints = 2;
-        private bool GroupNoFeint => CombatAiState.GroupFightMode
+        private bool GroupNoFeint => ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission)
+            || (CombatAiState.GroupFightMode
             && CombatAiState.GroupNativeTarget && !Agent.IsMainAgent
-            && (CombatAiState.GfNofeint || _feintChain >= MaxGroupFeints);
+            && (CombatAiState.GfNofeint || _feintChain >= MaxGroupFeints));
 
         // 4w gap predicate (gap toggle): the steered gtnative pair fight
         // meters attacks -- mandatory breathe + in-reach/in-front starts.
@@ -3544,6 +3558,7 @@ namespace CombatAI
         private bool GroupCanStartAttack(Agent target)
         {
             _gfDefBlocked = false;
+            bool managed = ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission);
             if (_nmReturningToLine || !ManagedAttackCommitted(target))
                 return false;
             if (!GroupGap)
@@ -3561,8 +3576,8 @@ namespace CombatAI
                     if (!CombatLive(a) || (a.Position.AsVec2 - Agent.Position.AsVec2).Length > lim)
                         continue;
                     Agent.ActionStage st = a.GetCurrentActionStage(1);
-                    if (st == Agent.ActionStage.AttackReady || st == Agent.ActionStage.AttackQuickReady
-                        || st == Agent.ActionStage.AttackRelease)
+                    if (managed ? st == Agent.ActionStage.AttackRelease && ManagedGuardThreat(a, false, true)
+                        : IsSwingStage(st))
                     {
                         _gfDefBlocked = true;
                         return false;
@@ -5004,7 +5019,8 @@ namespace CombatAI
             Mission m = Agent.Mission;
             if (m == null)
                 return null;
-            if (GroupLockDefense)
+            bool managed = ManagedChargeTargeting.AgentInManagedScope(Agent, m);
+            if (managed || GroupLockDefense)
             {
                 // Managed scope (user spec): DEFENSE IS TARGET-FREE. A
                 // non-target enemy releasing a swing at us is answered with
@@ -5012,7 +5028,6 @@ namespace CombatAI
                 // (normal duel defense). The managed matrix is the only
                 // target authority -- the attacker's native lock is parallel
                 // noise under full bypass and must not gate this scan.
-                bool managed = ManagedChargeTargeting.ManagedScope(m);
                 Agent gb = null; float gbd = float.MaxValue;
                 foreach (Agent a in m.Agents)
                 {
@@ -5025,14 +5040,13 @@ namespace CombatAI
                     // no registry. Only a release whose lock is ON ME counts
                     // as incoming. The free-fallback keeps the claim check
                     // (a free attacker's lock sits at -1 mid-chain).
-                    // Managed scope: any enemy release in reach counts.
-                    bool aimed = managed
-                        || a.GetTargetAgent() == Agent
-                        || (GroupUpDownOnly && GroupAimedAtMe(a));
+                    bool aimed = managed ? ManagedGuardThreat(a, ready: false, releasing: true)
+                        : a.GetTargetAgent() == Agent || (GroupUpDownOnly && GroupAimedAtMe(a));
                     if (!aimed)
                         continue;
-                    float gd = Agent.Position.DistanceSquared(a.Position);
-                    float gr = MeleeReachOf(a) + 1.2f;
+                    float gd = managed ? (a.Position.AsVec2 - Agent.Position.AsVec2).LengthSquared
+                        : Agent.Position.DistanceSquared(a.Position);
+                    float gr = MeleeReachOf(a) + (managed ? 0.25f : 1.2f);
                     if (gd > gr * gr || gd >= gbd) continue;
                     gbd = gd; gb = a;
                 }
@@ -5058,6 +5072,22 @@ namespace CombatAI
                 best = a;
             }
             return best;
+        }
+
+        private static bool IsSwingStage(Agent.ActionStage stage)
+            => stage == Agent.ActionStage.AttackReady || stage == Agent.ActionStage.AttackQuickReady
+                || stage == Agent.ActionStage.AttackRelease;
+
+        private bool ManagedGuardThreat(Agent attacker, bool ready, bool releasing)
+        {
+            if ((!ready && !releasing) || !CombatLive(attacker) || !Agent.IsEnemyOf(attacker)) return false;
+            Vec2 to = attacker.Position.AsVec2 - Agent.Position.AsVec2;
+            float distance = to.Length;
+            if (distance < 0.01f) return false;
+            Vec2 bearing = to / distance;
+            return ManagedGroupTactics.CanGuard(releasing, ready, ManagedChargeTargeting.IsTargeting(attacker, Agent),
+                Vec2.DotProduct(FlatUnit(ViewFacingOf(Agent)), bearing),
+                Vec2.DotProduct(FlatUnit(ViewFacingOf(attacker)), -bearing), distance, MeleeReachOf(attacker));
         }
 
         // The OTHER live designated spar participant (attacker or player),
@@ -7410,18 +7440,19 @@ namespace CombatAI
             //            faces BETWEEN the two attackers while the lock stays
             //            on the rig primary. The spar attacker and every other
             //            mode keep their existing behavior.
+            bool managedScopeSteer = ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission);
             bool steerWanted = CombatAiState.NativeSteer
                 && !CombatAiState.LookTestMode && !CombatAiState.LookOnlyMode
                 && !CombatAiState.HoldSpinMode && !CombatAiState.LockThrashMode
                 && !(CombatAiState.FaceFrameMode && Agent.Index == CombatAiState.FaceFrameAgentIndex)
-                && ((CombatAiState.DuelMode
+                && (managedScopeSteer || (CombatAiState.DuelMode
                         && !CombatAiState.SparMode && !CombatAiState.GroupFightMode
                         && !(CombatAiState.DuoAttackMode && ArenaDuoCoordinator.IsParticipant(Agent.Index)))
                     || (CombatAiState.SparMode && CombatAiState.SparFree
                         && Agent.Index == CombatAiState.SparDefenderIndex)
                     || (CombatAiState.GroupFightMode && CombatAiState.GroupFree
                         && GroupLineup.Phase == GroupLineup.Ph.Fight))
-                && !Agent.HasMount && IsEligibleForTestModes();
+                && !Agent.HasMount && (managedScopeSteer || IsEligibleForTestModes());
             if (steerWanted && !NativeSteerOverride.Armed)
                 NativeSteerOverride.EnsureArmed();
             bool steerActive = steerWanted && NativeSteerOverride.Armed;
@@ -7489,20 +7520,21 @@ namespace CombatAI
             // attackers while the lock stays on the rig primary. Any window we
             // shouldn't steer (not driving, dodge step, native hand-off) drops
             // the membership so native steering resumes the same tick.
-            // FULL-BYPASS managed scope: the free camera steers EVERY driven
-            // group agent toward its matrix target -- the defender-layer
-            // restriction and the threat-median heading are experiment
-            // machinery the simple build does not use (user spec: face the
-            // target, no median look even when 2v1).
-            bool managedScopeSteer = Agent.Mission != null
-                && ManagedChargeTargeting.ManagedScope(Agent.Mission);
             bool steerDrive = steerActive && driving && !DodgeOwnsBody && !_handOffToNative
                 && (!_steerGroup || _gfLayerActive || managedScopeSteer);   // 4x: free camera lives only inside the layer (managed scope excepted)
             bool steerWrote = false;
             if (steerDrive)
             {
                 Vec2 stDir = Vec2.Zero;
-                if (_steerSparDef)
+                if (managedScopeSteer)
+                {
+                    // State after the FSM includes the first windup tick;
+                    // native release can still be live as the FSM recovers.
+                    bool attacking = CommitmentActionInFlight
+                        || Agent.GetCurrentActionStage(1) == Agent.ActionStage.AttackRelease;
+                    stDir = ManagedCombatFacing(attacking);
+                }
+                else if (_steerSparDef)
                 {
                     // holdA = our last commanded angle: the >160deg spread HOLD
                     // keeps steering toward it instead of snapping to the seam.
@@ -7539,16 +7571,8 @@ namespace CombatAI
                         if (toT.LengthSquared > 0.0001f)
                             stDir = FlatUnit(toT);
                     }
-                    // Group pair fight free look: the threat-median heading
-                    // replaces face-the-lock whenever GroupComputeLook armed
-                    // it (never armed while attacking). Managed scope keeps
-                    // face-the-target always (user spec: no median look).
-                    if (_steerGroup && _gfLookValid && !managedScopeSteer)
+                    if (_steerGroup && _gfLookValid)
                         stDir = _gfLookDir;
-                    // research/30 facing policy: during the advance the agent
-                    // faces the group forward; combat faces the target.
-                    if (managedScopeSteer && _nmFacingDir.LengthSquared > 0.0001f)
-                        stDir = _nmFacingDir;
                 }
                 if (stDir.LengthSquared > 0.0001f)
                 {

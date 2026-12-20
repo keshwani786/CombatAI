@@ -43,10 +43,11 @@ group - while the target system informs instead of forcing: every agent
 commits to a target by its own rules, and a centralized arbitration pass only
 resolves competing claims.
 
-See `32_group_fight_current_design.md` in `docs/` (mirror) or `research/`
-(ExampleMod) for the detailed post-ai143 design and acceptance checklist.
-The PDF renderer is `tools/render_group_fight_design.py` (Python + ReportLab);
-pass that Markdown file and the desired PDF output path.
+See `research/33_group_fight_player_guide.md` for the illustrated,
+player-facing design. To make the PDF, pass that guide and the desired
+output path to `tools/render_group_fight_design.py` (Python + ReportLab).
+`32_group_fight_current_design.md` in `docs/` (mirror) or `research/`
+(ExampleMod) retains the technical design and verification notes.
 
 ### Scope and modes
 
@@ -113,41 +114,35 @@ pass that Markdown file and the desired PDF output path.
      at the gate) + depth alignment and order-preserving lateral spreading.
      The 14 m width cap applies to the arena, not an entire field army.
      Arena scans use `ArenaRoster` only.
-   - Close (pd <= 3x reach): standoff-orbit goal decoded from native
-     `steer_submit_chase`: goal = victimPos + velocityLead - orbitDir *
-     standoff, orbitDir re-rolled by random +-45 deg every ~1.6 s. The
-     standoff radius follows a band/dart cycle: BAND 1.75x reach (+0.25 when
-     the victim swings) <-> DART to the strike standoff (0.85x reach, +0.5
-     swing, x0.8 crowded) on a jittered rhythm (wait 0.8-2.0 s, max 2.2 s),
-     back out once the window elapsed and the FSM is back in Approach.
-     Initial/ordinary/return target changes enter the band first; only an
-     accepted temporary attack or an existing swing enters dart immediately.
-     Both band and dart use a neighbor-relative corridor at contact.
-     The group's forward direction survives centroid overlap; existing
-     swings retain their motion. An unneeded chase outside the front
-     yields to recovery, and an isolated fighter can rejoin a local group.
+   - Close (pd <= 3x reach): close into reach, then hold the line.
+     Repair meaningful depth or lateral drift when it preserves reach;
+     make space under credible close pressure. No orbit rerolls or timed
+     retreats. Contact does not revoke valid targets or reverse approach.
+   - Separated fighters rejoin a local edge without dropping their target.
+     Immediate threats, nearby relief and a validated incoming approach
+     can take precedence. When repositioning, face nearby pressure.
    - No commitment: support about 1.6 m behind a nearby teammate rather than
      converging on the team centroid; rejoin when separated. With no allies,
      maintain defensive distance instead of chasing an uncommitted enemy.
-   - Spatial awareness (`AgentClearance`, shared with spar): wall ahead ->
-     sidestep around (rotated clearance pick); orbit goal checked with an
-     unbounded straight-line fit probe (`StraightReach`) and rotated to the
-     open side when blocked; clearance ring + mission boundary push the
-     standoff goal 0.6 m off walls.
-   - Facing: advance faces the group forward (`_nmFacingDir`); combat faces
-     the target (native steer channel).
-   - Tactical states (`[TACT]`): Regroup, GroupAdvance, FrontlineReady,
-     Engage, Support (band + backline) - derived from the movement phases.
+   - Spatial awareness (`AgentClearance`, shared with spar): the existing
+     wall and friendly-body sidesteps apply to advance, fighting and rejoin.
+   - Facing: advance along the front and scan nearby threats. Close to the
+     committed target, free look keeps it inside the attack-start cone.
+     Windup through release steers directly at the published target;
+     blocking can briefly turn toward a credible release without retargeting.
 5. **Combat FSM**: new attacks require the live matrix target, including
    counters and ripostes, and are withheld during return-to-line movement.
+   Unassigned fighters prefer an uncovered, path-valid local matchup at
+   first contact. A close commitment takes precedence over regrouping,
+   and an unrelated enemy holding a windup does not veto attack entry.
    Targetless agents run defense and finish existing
    actions, but the nearest-enemy fallback is not attack permission.
    The group wrapper owns the clock; the nested duel FSM does not advance it twice.
    In managed scope agents dodge only the player's
-   kicks (swing dodges are off; blocks handle swings). **Target-free defense**: any enemy in
-   `AttackRelease` within reach + 1.2 m is answered by the spar side-threat
-   defense (`FindSparThreat` -> `BlockFlagVs` / dodge), not only the
-   committed target.
+   kicks. Managed group feint block-taps are off. **Target-free defense**:
+   intent alone is not a block trigger. A visible, in-reach release can
+   be blocked without changing the defender's target; an incidental swing
+   needs a stronger bearing toward the defender.
 
 ### Verification and remaining work
 
@@ -159,7 +154,7 @@ pass that Markdown file and the desired PDF output path.
   split/merge, coordinated tempo and route-aware gap selection remain open.
 - Unit tests and compilation cannot establish in-game formation quality,
   facing/block success, or combat results. Recheck 2v2 and 20v20 in Bannerlord.
-- Build `9f34238e`: 32 regressions pass; Debug deploys with zero errors and
+- Build `fc154341`: 42 regressions pass; Debug deploys with zero errors and
   four existing warnings. The `32` design document records the current
   contracts and runtime acceptance checklist.
 
@@ -193,7 +188,7 @@ pass that Markdown file and the desired PDF output path.
 | `[TEMP]` / `[TEMP-END]` | temporary quick switch start / end + reason |
 | `[HELP]` | help-tier commitment (pressured ally) |
 | `[TACT]` | tactical state transitions |
-| `[NMOVE]` | movement phase: adv/front/band/dart/recover/rejoin/regroup, pd, align, standoff, speed |
+| `[NMOVE]` | movement phase: adv/front/close/hold-line/align/make-space/rejoin/regroup, pd, align, speed |
 | `[DUEL] ... side-attack blocked` | target-free side defense fired |
 | `[DODGE]` | dodge execution |
 | `[STUCK]` / `[RIGESC]` / `[RIGWALL]` | clearance / escape diagnostics |
@@ -209,7 +204,7 @@ pass that Markdown file and the desired PDF output path.
 - `ManagedGroupTactics.cs` - inferred player focus, local groups, contact
   corridor and rejoin geometry.
 - `CombatAiOverrideComponent.GroupFight.cs` - group FSM drive
-  (`ComputeGroupPairFlag`), `NativeMarchGoal` (advance cohesion, band/dart,
+  (`ComputeGroupPairFlag`), `NativeMarchGoal` (advance cohesion, holding/closing,
   spatial awareness), `NativeRegroupGoal`, tactical states, facing dir.
 - `CombatAiOverrideComponent.GroupTarget.cs` - legacy group target/FSM
   interactions (defender layer etc.).

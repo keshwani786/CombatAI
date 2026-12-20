@@ -40,7 +40,9 @@ namespace CombatAI
         internal sealed class CombatContext
         {
             public Func<int, bool> IsLive, HoldsBlock;
-            public Func<int, int, bool> CanAttack, CanPursue;
+            public Func<int, bool> AtFrontContact { get; set; }
+            public Func<int, int, bool> CanAttack;
+            public Func<int, int, bool> CanPursue { get; set; }
             public Action<string> Log;
         }
 
@@ -132,6 +134,18 @@ namespace CombatAI
             => (c.Incoming || c.RecentHit) && c.Distance <= EngagementEnter(f)
                 + (_engaged.TryGetValue(f.Id, out int id) && id == c.Id ? 1f : 0f);
 
+        internal static bool IsCloseRelief(Candidate c)
+            => c.PressuredAlly >= 0 && c.Distance <= 8f && c.PathDistance <= 10f;
+
+        internal static float IncomingApproachRange(IEnumerable<Candidate> options, Dictionary<int, int> externalClaims)
+        {
+            float nearest = float.MaxValue;
+            foreach (Candidate c in options)
+                if (externalClaims == null || Claims(externalClaims, c.Id) == 0)
+                    nearest = Math.Min(nearest, c.Distance);
+            return Math.Max(8f, nearest * 1.35f + 2f);
+        }
+
         internal static int[] Commit(Fighter[] fighters, Dictionary<int, int> externalClaims,
             Dictionary<int, float> pressuredFor, HashSet<int> loneEnemies, float now,
             CombatContext combat, Func<int, int, float, bool> struckSince)
@@ -171,6 +185,8 @@ namespace CombatAI
             var rankedPri = new List<int>[n];
             var whyOf = new string[n];
             var engaged = new bool[n];
+            var strikingMatchup = new bool[n];
+            var localOpening = new bool[n];
             var keepAllowed = new bool[n];
             var peeling = new bool[n];
             var keeper = new Dictionary<int, int>();
@@ -178,6 +194,13 @@ namespace CombatAI
             {
                 engaged[i] = CombatEngaged(fighters[i], options[i]);
                 Fighter f = fighters[i];
+                if (combat?.AtFrontContact?.Invoke(f.Id) == true)
+                {
+                    strikingMatchup[i] = !f.CurrentBlocked && TryOption(options[i], f.Current, out Candidate strike)
+                        && strike.Distance <= f.Reach && strike.Front >= 0.5f;
+                    localOpening[i] = f.Current < 0 && Array.Exists(options[i], c => IsFrontMatchup(f, c)
+                        && Claims(currentClaims, c.Id) == 0 && combat.CanPursue?.Invoke(f.Id, c.Id) != false);
+                }
                 if (f.Current < 0 || f.CurrentBlocked || !TryOption(options[i], f.Current, out Candidate cur)) continue;
                 if (!keeper.TryGetValue(f.Current, out int old)
                     || (engaged[i] && f.CurrentIncoming && !(engaged[old] && fighters[old].CurrentIncoming))
@@ -194,10 +217,12 @@ namespace CombatAI
                 bool currentThreat = !f.CurrentBlocked && TryOption(options[i], f.Current, out Candidate currentOption)
                     && IncomingThreat(f, currentOption);
                 bool answerIncoming = !currentThreat && Array.Exists(options[i],
-                    c => c.Id != f.Current && IncomingThreat(f, c));
+                    c => c.Id != f.Current && IncomingThreat(f, c) && (!strikingMatchup[i] || c.RecentHit));
                 bool coveredByAlly = f.Current >= 0 && Claims(externalClaims, f.Current) > 0 && !currentThreat;
                 bool canKeep = f.Current >= 0 && combat?.CanPursue?.Invoke(f.Id, f.Current) != false;
-                keepAllowed[i] = !answerIncoming && !coveredByAlly && (canKeep || currentThreat);
+                bool canRelieve = !engaged[i] && !strikingMatchup[i] && !currentThreat && Array.Exists(options[i], c => c.Id != f.Current
+                    && IsCloseRelief(c) && Claims(currentClaims, c.Id) == 0 && combat?.CanPursue?.Invoke(f.Id, c.Id) != false);
+                keepAllowed[i] = !answerIncoming && !coveredByAlly && !canRelieve && (canKeep || currentThreat);
                 peeling[i] = coveredByAlly || (keeper.TryGetValue(f.Current, out int keeperIndex) && keeperIndex != i
                     && Claims(currentClaims, f.Current) >= 2
                     && Array.Exists(options[i], c => c.Id != f.Current && Claims(currentClaims, c.Id) == 0
@@ -318,7 +343,7 @@ namespace CombatAI
                 }
 
                 bool peel = peeling[i];
-                if (keepAllowed[i] && engaged[i] && (!peel || f.CurrentIncoming))
+                if (keepAllowed[i] && (engaged[i] || strikingMatchup[i]) && (!peel || f.CurrentIncoming))
                 {
                     // Physical combat survives small spacing/intent fluctuations.
                     picks[i] = f.Current;
@@ -352,23 +377,21 @@ namespace CombatAI
                 rankedIds[i] = new List<int>();
                 rankedScore[i] = new List<float>();
                 rankedPri[i] = new List<int>();
-                float nearest = float.MaxValue;
-                foreach (Candidate c in options[i])
-                    if (Claims(externalClaims, c.Id) == 0)
-                        nearest = Math.Min(nearest, c.Distance);
-                float approachRange = Math.Max(8f, nearest * 1.35f + 2f);
+                float approachRange = IncomingApproachRange(options[i], externalClaims);
                 bool betterApproach = !engaged[i] && TryOption(options[i], f.Current, out Candidate oldApproach)
                     && Array.Exists(options[i], c => c.Id != f.Current && !c.Flank && c.Crossing <= oldApproach.Crossing
                         && Claims(currentClaims, c.Id) == 0 && Claims(externalClaims, c.Id) == 0
                         && c.Distance + 1.5f < oldApproach.Distance && c.Grade > oldApproach.Grade * 1.35f);
                 foreach (Candidate c in options[i])
                 {
-                    bool immediate = IncomingThreat(f, c);
+                    bool immediate = IncomingThreat(f, c) && (!strikingMatchup[i] || c.Id == f.Current || c.RecentHit);
+                    bool local = localOpening[i] && IsFrontMatchup(f, c);
+                    bool incoming = !engaged[i] && c.Incoming && c.Distance <= approachRange && (!localOpening[i] || local);
+                    bool relief = !engaged[i] && !strikingMatchup[i] && IsCloseRelief(c)
+                        && (Claims(currentClaims, c.Id) == 0 || c.Id == f.Current);
                     if (Claims(externalClaims, c.Id) != 0 && !immediate) continue;
                     if (combat?.CanPursue?.Invoke(f.Id, c.Id) == false && !immediate) continue;
-                    if (f.BackLine && c.Flank && c.Distance > 3f && !immediate) continue;
                     if (f.CurrentBlocked && c.Id == f.Current) continue;
-                    bool incoming = !engaged[i] && c.Incoming && c.Distance <= approachRange;
                     bool help = c.PressuredAlly >= 0 && pressuredFor != null
                         && pressuredFor.TryGetValue(c.PressuredAlly, out float ps) && ps >= HelpSeconds
                         && c.Distance <= HelpMeters;
@@ -381,12 +404,15 @@ namespace CombatAI
                     bool incumbentPiled = incumbent && Claims(currentClaims, c.Id) >= 2;
                     int pri;
                     if (immediate) pri = 6;
+                    else if (relief) pri = 5;
                     else if (incoming) pri = 4;
                     else if (help) pri = 3;
                     else if (incumbent) pri = incumbentPiled || betterApproach ? 1 : 2;
-                    else if (free && EffectiveDistance(c) <= FreeEnemyMeters) pri = 2;
+                    else if (free && EffectiveDistance(c) <= FreeEnemyMeters) pri = localOpening[i] && !local ? 1 : 2;
                     else pri = 0;
                     float grade = c.Grade * (c.Flank ? FlankFormationPenalty : 1f);
+                    if (f.BackLine && c.Flank && c.Distance > 3f && c.Id != f.Current && !incoming && !relief)
+                        grade *= 0.5f;
                     if (loneEnemies != null && loneEnemies.Contains(c.Id)) grade += LoneBonus;
                     rankedIds[i].Add(c.Id);
                     rankedScore[i].Add(grade);
@@ -483,6 +509,11 @@ namespace CombatAI
                         chosen = id; chosenPri = pri; shared = cnt > 0;
                         break;
                     }
+                    if (pri == 5)
+                    {
+                        if (cnt == 0) { chosen = id; chosenPri = pri; break; }
+                        continue;
+                    }
                     if (pri >= 3)
                     {
                         if (cnt < 2) { chosen = id; chosenPri = pri; shared = cnt > 0; break; }
@@ -570,7 +601,7 @@ namespace CombatAI
                     Log($"[SUGGEST] #{f.Id} cand=[{string.Join(",", sugg)}] lone=[{LoneList(loneEnemies, rankedIds[i])}]");
                     Log($"[COMMIT] #{f.Id} -> #{chosen} reason={whyOf[i]}");
                 }
-                if (chosenPri == 3 && chosen != f.Current)
+                if ((chosenPri == 3 || chosenPri == 5) && chosen != f.Current)
                 {
                     int ally = -1;
                     if (TryFindCandidate(options[i], chosen, out Candidate hc)) ally = hc.PressuredAlly;
@@ -602,7 +633,10 @@ namespace CombatAI
             => TryOption(options, id, out Candidate c) ? c.Distance : float.MaxValue;
 
         private static string TierLabel(int pri, bool incumbent)
-            => pri >= 6 ? "threat" : pri >= 4 ? "incoming" : pri >= 3 ? "help" : incumbent ? "keep" : pri == 2 ? "free" : "grade";
+            => pri >= 6 ? "threat" : pri == 5 ? "cover" : pri >= 4 ? "incoming" : pri >= 3 ? "help" : incumbent ? "keep" : pri > 0 ? "free" : "grade";
+
+        private static bool IsFrontMatchup(Fighter f, Candidate c)
+            => !c.Flank && c.Distance <= ManagedGroupTactics.LocalMatchupRange(f.Reach);
 
         private static bool TryFindCandidate(Candidate[] options, int id, out Candidate found)
         {
