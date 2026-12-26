@@ -28,7 +28,7 @@ namespace CombatAI
     internal static class ManagedSuggestCommit
     {
         private const float TempWindowSeconds = 2.5f;    // research/30 §3 window
-        private const float TempCooldownSeconds = 4f;    // between temp switches
+        private const float TempCooldownSeconds = 2.5f;    // between temp switches
         private const float TempCandidateMeters = 4f;    // nearby suggestion only
         private const float TempTriggerRange = 5f;       // target must be this close to be "blocking at me"
         private const float HelpSeconds = 5f;            // sustained-pressure threshold
@@ -103,6 +103,12 @@ namespace CombatAI
         internal static bool IsTemporaryTarget(int actor, int target)
             => _temp.TryGetValue(actor, out TempState state) && !state.Returning
                 && state.Started >= 0f && state.TempTarget == target;
+
+        // Who a fighter is really fighting: during a quick switch that is still
+        // the primary, so teammates and the line do not treat it as free.
+        internal static int CommittedTarget(int actor, int published)
+            => _temp.TryGetValue(actor, out TempState state) && !state.Returning && state.Primary >= 0
+                ? state.Primary : published;
 
         internal static bool WantsTemporaryQuick(int actor, int target)
             => IsTemporaryTarget(actor, target) && !_temp[actor].QuickStarted && !_temp[actor].Hit;
@@ -310,9 +316,12 @@ namespace CombatAI
                     bool hit = ts.Hit || (ts.Started >= 0f && struckSince != null && struckSince(f.Id, ts.TempTarget, ts.Started));
                     if (hit && !ts.Hit) RecordTemporaryHit(f.Id, ts.TempTarget);
                     bool tempAlive = combat?.IsLive?.Invoke(ts.TempTarget) == true;
-                    if (ts.Returning || expired || hit || !tempAlive)
+                    // One quick swing, then straight back to the primary.
+                    bool swung = ts.QuickStarted && now - ts.Started >= 0.5f;
+                    if (ts.Returning || expired || hit || swung || !tempAlive)
                     {
-                        string reason = ts.Returning ? ts.EndReason : hit ? "hit" : expired ? "expired" : "invalid";
+                        string reason = ts.Returning ? ts.EndReason : hit ? "hit" : expired ? "expired"
+                            : swung ? "swung" : "invalid";
                         int primary = ts.Primary;
                         if (primary >= 0 && primary != ts.TempTarget && combat?.IsLive?.Invoke(primary) == true
                             && TryOption(options[i], primary, out Candidate primaryOption)
@@ -370,9 +379,9 @@ namespace CombatAI
                 if (keepAllowed[i] && !peeling[i] && f.Current >= 0 && !f.CurrentBlocked && combat != null
                     && TryOption(options[i], f.Current, out Candidate curC)
                     && EffectiveDistance(curC) <= Math.Min(TempTriggerRange, EngagementEnter(f))
-                    && (combat.HoldsBlock?.Invoke(f.Current) == true
+                    && ((combat.HoldsBlock?.Invoke(f.Current) == true && combat.Exposed?.Invoke(f.Id, f.Current) != true)
                         || (combat.Exposed != null && Array.Exists(options[i], c => c.Id != f.Current
-                            && c.Distance <= f.Reach && combat.Exposed(f.Id, c.Id)))))
+                            && c.Distance <= f.Reach * 1.15f && combat.Exposed(f.Id, c.Id)))))
                 {
                     _tempCooldown.TryGetValue(f.Id, out float cd);
                     if (now >= cd)
@@ -393,7 +402,8 @@ namespace CombatAI
                             if (Claims(currentClaims, c.Id) >= 2) continue;   // review 3: no temp pile-on
                             // ai141: do not temp-switch to another blocker -- the
                             // point is to hit someone who is not turtling.
-                            if (combat.HoldsBlock?.Invoke(c.Id) == true || combat.CanAttack?.Invoke(f.Id, c.Id) != true) continue;
+                            if (combat.HoldsBlock?.Invoke(c.Id) == true && combat.Exposed?.Invoke(f.Id, c.Id) != true
+                                || combat.CanAttack?.Invoke(f.Id, c.Id) != true) continue;
                             bool free = Claims(currentClaims, c.Id) == 0;
                             float sc = c.Grade * (free ? 1.6f : 0.5f) * (c.Flank ? FlankFormationPenalty : 1f);
                             if (sc > bestScore) { bestScore = sc; best = c.Id; }

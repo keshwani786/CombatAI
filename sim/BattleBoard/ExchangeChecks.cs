@@ -16,9 +16,6 @@ namespace BattleBoard
 
             a.PriorityMove = true;
             Exchange.Tick(world);
-            Check(a.Combat.Phase == Exchange.Stage.Approach, "attack interrupted a priority step");
-            a.PriorityMove = false;
-            Exchange.Tick(world);
             Check(a.Combat.Phase == Exchange.Stage.Ready && !a.Combat.PlantsFeet, "ready attack planted the fighter");
             world.Now = 0.11f;
             Exchange.Tick(world);
@@ -80,7 +77,10 @@ namespace BattleBoard
             b.Pos += new Vector2(1f, 0f);
             world.Now = a.Combat.Until + 0.01f;
             Exchange.Tick(world);
-            Check(a.Combat.Phase == Exchange.Stage.Recover && a.Combat.Releases == 1, "the attack released after its target left range");
+            Check(a.Combat.IsReady && a.Combat.Releases == 1, "a step out of range should keep the attack loaded, not release it");
+            b.Pos += new Vector2(2f, 0f);
+            Exchange.Tick(world);
+            Check(a.Combat.Phase == Exchange.Stage.Recover && a.Combat.Releases == 1, "a lost target kept the attack loaded");
 
             world.Now = 8f;
             b.Pos = new Vector2(11.35f, 10f);
@@ -91,7 +91,7 @@ namespace BattleBoard
             Exchange.Tick(world);
             Check(a.Combat.Phase == Exchange.Stage.Feint && !a.Combat.PlantsFeet && a.Combat.Releases == 1,
                 "the fake planted the fighter or released a strike");
-            Console.WriteLine("Exchange checks passed: movement priority, release alignment, recovery lull, side block, rear cancel, range recheck, feint.");
+            Console.WriteLine("Exchange checks passed: free loading while moving, release alignment, recovery lull, side block, rear cancel, range recheck, feint.");
             return 0;
         }
 

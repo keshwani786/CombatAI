@@ -221,8 +221,10 @@ namespace BattleBoard
                     ? actor.Map.ReleaseExposure(Movement.Point(actor.Pos), b, Movement.Point(foe.Pos), Fighter.Reach) : 0f,
                 LineFit = GroupOrders.LineFit,
                 Exposed = (a, b) => w.ById(a) is Fighter from && w.ById(b) is Fighter foe && foe.Alive
-                    && foe.Committed >= 0 && foe.Committed != a && foe.Pos != from.Pos
-                    && Vector2.Dot(foe.Face, Vector2.Normalize(from.Pos - foe.Pos)) < 0f,
+                    && foe.Pos != from.Pos
+                    && CombatAI.ManagedGroupTactics.Opening(foe.Combat.Phase == Exchange.Stage.Block,
+                        foe.Combat.IsAttacking, foe.Committed == a,
+                        Vector2.Dot(foe.Face, Vector2.Normalize(from.Pos - foe.Pos))),
                 Log = null
             };
 

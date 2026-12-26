@@ -31,10 +31,20 @@ namespace BattleBoard
                 ref State state = ref f.Combat;
                 if (f.IsPlayer) { state.Phase = Stage.Approach; continue; }
                 Fighter target = w.ById(state.AttackTarget);
-                if (state.IsReady && (f.Id == w.PinnedId || f.Committed != state.AttackTarget
-                    || w.Now - state.ReadySince > Tactics.GroupReadyLimit
-                    || !SafeWindow(w, f, target, Fighter.Reach * 1.05f, false, state.Phase == Stage.Aim)))
-                    Recover(f, w.Now);
+                if (state.IsReady)
+                {
+                    Read(w, f, target, out _, out _, out bool neighbourOpen);
+                    bool switchOpening = state.Phase != Stage.Aim && neighbourOpen
+                        && w.Now - state.ReadySince > 0.35f && Covers(target, f);
+                    if (f.Id == w.PinnedId || f.Committed != state.AttackTarget || switchOpening
+                        || w.Now - state.ReadySince > Tactics.GroupReadyLimit
+                        || !SafeWindow(w, f, target, false, state.Phase == Stage.Aim))
+                    {
+                        Recover(w, f);
+                        // Wait one planner pass so the switch can be granted.
+                        if (switchOpening) state.NextAttackAt = w.Now + 0.35f;
+                    }
+                }
                 if (w.Now < state.Until && state.Phase != Stage.Aim) continue;
                 switch (state.Phase)
                 {
@@ -49,23 +59,32 @@ namespace BattleBoard
                             state.Phase = Stage.Feint;
                             state.Until = w.Now + 0.24f;
                             SimLog.Write($"[FEINT] t={w.Now:F2} #{f.Id} target=#{state.AttackTarget}");
+                            BiteFeint(w, f, target);
                             break;
                         }
                         goto case Stage.Feint;
                     case Stage.Feint:
+                        // Not the moment yet: stay loaded instead of throwing it away.
+                        if (!SafeWindow(w, f, target, false, true)
+                            && w.Now - state.ReadySince < Tactics.GroupReadyLimit - Tactics.GroupReleaseAimSeconds)
+                        {
+                            state.Phase = Stage.Hold;
+                            state.Until = w.Now + 0.05f;
+                            break;
+                        }
                         state.Phase = Stage.Aim;
                         state.Until = w.Now + Tactics.GroupReleaseAimSeconds;
                         goto case Stage.Aim;
                     case Stage.Aim:
-                        if (!SafeWindow(w, f, target, Fighter.Reach * 1.05f, false, true))
+                        if (!SafeWindow(w, f, target, false, true))
                         {
-                            Recover(f, w.Now);
+                            Recover(w, f);
                             break;
                         }
                         Vector2 aim = Vector2.Normalize(target.Pos - f.Pos);
                         if (Vector2.Dot(f.Face, aim) < Tactics.GroupReleaseAimDot)
                         {
-                            if (w.Now >= state.Until) Recover(f, w.Now);
+                            if (w.Now >= state.Until) Recover(w, f);
                             break;
                         }
                         state.Phase = Stage.Release;
@@ -77,10 +96,10 @@ namespace BattleBoard
                         break;
                     case Stage.Release:
                         state.LastReleaseEnd = w.Now;
-                        Recover(f, w.Now);
+                        Recover(w, f);
                         break;
                     case Stage.Block:
-                        Recover(f, w.Now);
+                        Recover(w, f);
                         break;
                     case Stage.Recover:
                         state.Phase = Stage.Approach;
@@ -136,12 +155,10 @@ namespace BattleBoard
 
             foreach (Fighter f in w.Agents)
             {
-                if (!f.Alive || f.IsPlayer || f.Id == w.PinnedId || f.Combat.Phase != Stage.Approach
-                    || w.Now < f.Combat.NextAttackAt) continue;
+                if (!f.Alive || f.IsPlayer || f.Id == w.PinnedId || f.Combat.Phase != Stage.Approach) continue;
                 Fighter target = f.Committed >= 0 ? w.ById(f.Committed) : null;
                 bool quick = target != null && Commit.WantsTemporaryQuick(f.Id, target.Id);
-                if (!quick && w.Now - f.CommittedAt < ThinkDelay(f)) continue;
-                if (!SafeWindow(w, f, target, Fighter.Reach, true, true)) continue;
+                if (!SafeWindow(w, f, target, true, false)) continue;
                 if (!quick && target.Combat.IsReady && target.Combat.AttackTarget == f.Id
                     && w.Now - target.Combat.ReadySince >= Tactics.HoldBiteAfterSeconds
                     && (f.Combat.LastBiteAttacker != target.Id || f.Combat.LastBiteAttempt != target.Combat.Attempts)
@@ -161,6 +178,9 @@ namespace BattleBoard
                         continue;
                     }
                 }
+                Read(w, f, target, out int swingsAtMe, out bool opening, out _);
+                if (!quick && (w.Now < f.Combat.NextAttackAt
+                    || w.Now - f.CommittedAt < ThinkDelay(f) * Tactics.Tempo(swingsAtMe, opening))) continue;
                 f.Combat.AttackTarget = target.Id;
                 f.Combat.Phase = Stage.Ready;
                 f.Combat.Attempts++;
@@ -168,9 +188,11 @@ namespace BattleBoard
                 f.Combat.Until = w.Now + 0.10f;
                 float durationRoll = Roll(f.Id, f.Combat.Attempts, 19u);
                 float kind = Roll(f.Id, f.Combat.Attempts, 7u);
-                f.Combat.WillFeint = !quick && kind < 0.16f;
+                f.Combat.WillFeint = !quick && kind < Tactics.FeintShare;
                 float hold = f.Combat.WillFeint ? 0.17f
-                    : kind < 0.34f ? Math.Min(0.68f, Tactics.LongAttackHold(durationRoll)) : Tactics.NormalAttackHold(durationRoll);
+                    : kind < Tactics.FeintShare + Tactics.HeldShare
+                        ? Math.Min(Tactics.LongHoldCap, Tactics.LongAttackHold(durationRoll))
+                        : Tactics.NormalAttackHold(durationRoll);
                 if (quick)
                 {
                     hold = 0.10f + Tactics.QuickAttackHoldSeconds;
@@ -181,21 +203,76 @@ namespace BattleBoard
         }
 
         public static bool CanTakeTemporaryAttack(World w, Fighter actor, Fighter target)
-            => actor.Alive && !actor.IsPlayer && actor.Id != w.PinnedId && actor.Combat.Phase == Stage.Approach
-                && w.Now >= actor.Combat.NextAttackAt && SafeWindow(w, actor, target, Fighter.Reach, true, true)
-                && StrikeLane(w, actor, target, Fighter.Reach, 0.65f);
-
-        private static bool SafeWindow(World w, Fighter actor, Fighter target, float reach, bool starting, bool avoidRelease)
         {
-            if (actor.PriorityMove || !StrikeLane(w, actor, target, reach, starting ? 0.5f : -1f))
-                return false;
-            Vector2 pressure = Facing.Pressure(w, actor, out bool release);
-            if (target.Id != actor.Committed && pressure.LengthSquared() > 0.0001f
-                && Vector2.Dot(pressure, Vector2.Normalize(target.Pos - actor.Pos)) > 0.999f)
-                pressure = Vector2.Zero;
-            return !(avoidRelease && release)
-                && actor.Map.ReleaseExposure(Tp(actor.Pos), target.Id, Tp(target.Pos), Fighter.Reach) <= 0.24f
+            if (!actor.Alive || actor.IsPlayer || actor.Id == w.PinnedId || actor.Combat.Phase != Stage.Approach
+                || !StrikeLane(w, actor, target, Fighter.Reach * 1.15f, 0.3f)) return false;
+            Vector2 pressure = PressureBeside(w, actor, target, out bool release);
+            return !release && Clear(actor, target, pressure);
+        }
+
+        // Loading is free: a block cancels it, so only the release is held to
+        // the view and exposure checks.
+        private static bool SafeWindow(World w, Fighter actor, Fighter target, bool starting, bool releasing)
+        {
+            float limit = releasing ? 1.05f : starting ? Tactics.GroupStartReach : Tactics.GroupHoldReach;
+            if (!StrikeLane(w, actor, target, Fighter.Reach * limit, starting ? 0.17f : -1f)) return false;
+            Vector2 pressure = PressureBeside(w, actor, target, out bool release);
+            if (releasing) return !release && Clear(actor, target, pressure);
+            return !release || pressure.LengthSquared() < 0.0001f
+                || Vector2.Dot(actor.Face, Vector2.Normalize(pressure)) >= 0.17f;
+        }
+
+        private static Vector2 PressureBeside(World w, Fighter actor, Fighter target, out bool release)
+        {
+            Vector2 pressure = Facing.Pressure(w, actor, out release);
+            return target.Id != actor.Committed && pressure.LengthSquared() > 0.0001f
+                && Vector2.Dot(pressure, Vector2.Normalize(target.Pos - actor.Pos)) > 0.999f
+                ? Vector2.Zero : pressure;
+        }
+
+        private static bool Clear(Fighter actor, Fighter target, Vector2 pressure)
+            => actor.Map.ReleaseExposure(Tp(actor.Pos), target.Id, Tp(target.Pos), Fighter.Reach) <= 0.24f
                 && Tactics.GroupViewSafe(Tp(actor.Face), Tp(target.Pos - actor.Pos), Tp(pressure));
+
+        // What the enemies around me are doing, the target's neighbours included.
+        private static void Read(World w, Fighter actor, Fighter target,
+            out int swingsAtMe, out bool opening, out bool neighbourOpen)
+        {
+            swingsAtMe = 0;
+            opening = neighbourOpen = false;
+            foreach (Fighter e in w.Agents)
+            {
+                if (!e.Alive || e.Team == actor.Team) continue;
+                Vector2 to = actor.Pos - e.Pos;
+                float distance = to.Length();
+                if (distance <= 0.01f || distance > Fighter.Reach * Tactics.GroupStartReach) continue;
+                bool attacking = e.Combat.IsAttacking;
+                bool aimed = e.Committed == actor.Id || attacking && e.Combat.AttackTarget == actor.Id;
+                if (attacking && aimed && distance <= Fighter.Reach + 0.5f) swingsAtMe++;
+                if (!Tactics.Opening(e.Combat.Phase == Stage.Block, attacking, aimed,
+                        Vector2.Dot(e.Face, to / distance))) continue;
+                opening = true;
+                if (e != target) neighbourOpen = true;
+            }
+        }
+
+        private static bool Covers(Fighter enemy, Fighter actor)
+            => enemy != null && enemy.Combat.Phase == Stage.Block && enemy.Pos != actor.Pos
+                && Vector2.Dot(enemy.Face, Vector2.Normalize(actor.Pos - enemy.Pos)) >= 0.6f;
+
+        private static void BiteFeint(World w, Fighter feinter, Fighter victim)
+        {
+            if (victim == null || !victim.Alive || victim.IsPlayer || victim.Id == w.PinnedId
+                || victim.Combat.IsAttacking || victim.Combat.Phase == Stage.Block
+                || !StrikeLane(w, victim, feinter, Fighter.Reach + 0.25f, 0.35f)
+                || Roll(victim.Id, feinter.Combat.Attempts, (uint)feinter.Id + 53u) >= Tactics.FeintBiteChance) return;
+            victim.Combat.Phase = Stage.Block;
+            victim.Combat.GuardAgainst = feinter.Id;
+            victim.Combat.Until = w.Now + Tactics.HoldBiteGuardSeconds;
+            victim.Combat.LastBlockAt = w.Now;
+            victim.Combat.Blocks++;
+            victim.ShakenUntil = w.Now + 0.6f;
+            SimLog.Write($"[BITE] t={w.Now:F2} #{victim.Id} feint=#{feinter.Id}");
         }
 
         private static Tactics.Point Tp(Vector2 v) => new Tactics.Point(v.X, v.Y);
@@ -209,11 +286,13 @@ namespace BattleBoard
                 && w.LineOfSight(actor.Pos, target.Pos);
         }
 
-        private static void Recover(Fighter f, float now)
+        private static void Recover(World w, Fighter f)
         {
+            Read(w, f, w.ById(f.Combat.AttackTarget), out int swingsAtMe, out bool opening, out _);
             f.Combat.Phase = Stage.Recover;
-            f.Combat.Until = now + Tactics.ExchangeRecoverSeconds;
-            f.Combat.NextAttackAt = Math.Max(f.Combat.NextAttackAt, now + Tactics.GroupResetSeconds(f.Id));
+            f.Combat.Until = w.Now + Tactics.ExchangeRecoverSeconds;
+            f.Combat.NextAttackAt = Math.Max(f.Combat.NextAttackAt,
+                w.Now + Tactics.GroupResetSeconds(f.Id) * Tactics.Tempo(swingsAtMe, opening));
         }
 
         private static float ThinkDelay(Fighter f) => 0.05f + ((f.Id * 7 + f.Combat.Releases * 3 + f.Combat.Blocks) % 13) * 0.02f;

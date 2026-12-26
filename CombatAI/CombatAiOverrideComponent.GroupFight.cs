@@ -949,6 +949,8 @@ namespace CombatAI
             _managedPressure = null;
             _pressureContact = default;
             _managedDangerousRelease = _managedPressureUrgent = _managedRearPressure = false;
+            _managedSwingsAtMe = 0;
+            _managedOpening = _managedNeighbourOpen = false;
             Vec3 at = Agent.Position;
             Vec2 pos = at.AsVec2;
             Vec2 view = FlatUnit(ViewFacingOf(Agent));
@@ -978,6 +980,15 @@ namespace CombatAI
                     ToPoint(enemy.GetCurrentVelocity()), ToPoint(enemyLook), ToPoint(view), targetDot, reach,
                     MeleeReachOf(enemy), aimed, !known || aimed || enemy.IsMainAgent, ready, releasing, enemy.IsMainAgent);
                 _managedDangerousRelease |= contact.Releasing;
+                bool attacking = ready || releasing;
+                if (attacking && aimed && distance <= MeleeReachOf(enemy) + 0.5f) _managedSwingsAtMe++;
+                if (distance <= reach * ManagedGroupTactics.GroupStartReach
+                    && ManagedGroupTactics.Opening(stage == Agent.ActionStage.Defend
+                        || stage == Agent.ActionStage.DefendParry, attacking, aimed, enemyDot))
+                {
+                    _managedOpening = true;
+                    if (enemy != opponent) _managedNeighbourOpen = true;
+                }
                 if (enemy == opponent && (CombatLive(_gfPair) || !contact.Releasing)) return;
                 float score = contact.Score;
                 if (enemy == previous) score += 0.15f;
@@ -994,6 +1005,10 @@ namespace CombatAI
                 if (entry.e != player) Consider(entry.e);
         }
 
+        private int _managedSwingsAtMe;
+        private bool _managedOpening, _managedNeighbourOpen;
+        private float ManagedTempo => ManagedGroupTactics.Tempo(_managedSwingsAtMe, _managedOpening);
+
         private Vec2 ManagedPressureOffset()
             => CombatLive(_managedPressure) ? _managedPressure.Position.AsVec2 - Agent.Position.AsVec2 : Vec2.Zero;
 
@@ -1003,24 +1018,35 @@ namespace CombatAI
             _managedGuardFacing = FlatUnit(source.Position.AsVec2 - Agent.Position.AsVec2);
         }
 
-        private string ManagedAttackVeto(Agent target, bool starting)
+        // Loading is free: feet and camera stay loose and a block cancels it,
+        // so only the release is held to the view and exposure checks.
+        private string ManagedAttackVeto(Agent target, bool starting, bool releasing = false)
         {
             if (!CombatLive(target) || !ManagedAttackCommitted(target)) return "matchup";
             Vec2 to = target.Position.AsVec2 - Agent.Position.AsVec2;
             float distance = to.Length;
             float reach = MeleeReach();
-            if (distance <= 0.01f || distance > reach * (starting ? 1f : 1.05f)) return "reach";
-            if (_nmReturningToLine || _managedPriorityMove) return "position";
+            float limit = releasing ? 1.05f : starting ? ManagedGroupTactics.GroupStartReach
+                : ManagedGroupTactics.GroupHoldReach;
+            if (distance <= 0.01f || distance > reach * limit) return "reach";
             Vec2 view = FlatUnit(ViewFacingOf(Agent));
+            if (starting)
+            {
+                if (_nmReturningToLine) return "position";
+                if (_managedDangerousRelease || _brainClock < _managedAttackAfter
+                    && !ManagedSuggestCommit.WantsTemporaryQuick(Agent.Index, target.Index))
+                    return "defend-or-reset";
+                return Vec2.DotProduct(view, to / distance) < 0.17f ? "turn" : null;
+            }
+            if (!releasing)
+                return _managedDangerousRelease && ManagedPressureOffset().LengthSquared > 0.0001f
+                    && Vec2.DotProduct(view, FlatUnit(ManagedPressureOffset())) < 0.17f ? "incoming-release" : null;
             bool inViewCheck = _pressureContact.Distance <= 2f * reach
                 || (_pressureContact.Approaching && _pressureContact.Arrival <= 0.60f);
             if (!ManagedGroupTactics.GroupViewSafe(ToPoint(view), ToPoint(to),
                 inViewCheck ? ToPoint(ManagedPressureOffset()) : default))
                 return "threat-view";
-            if (ReleaseExposure(target, reach) > 0.24f) return "exposed-release";
-            if (starting && (_managedDangerousRelease || _brainClock < _managedAttackAfter)) return "defend-or-reset";
-            if (starting && Vec2.DotProduct(view, to / distance) < 0.5f) return "turn";
-            return null;
+            return ReleaseExposure(target, reach) > 0.24f ? "exposed-release" : null;
         }
 
         internal float ReleaseExposure(Agent target, float reach)
@@ -1031,7 +1057,8 @@ namespace CombatAI
         private void ManagedAttackReset()
         {
             _managedAimUntil = 0f;
-            _managedAttackAfter = _brainClock + ManagedGroupTactics.GroupResetSeconds(Agent.Index);
+            _managedAttackAfter = _brainClock
+                + ManagedGroupTactics.GroupResetSeconds(Agent.Index) * ManagedTempo;
         }
 
         private bool CancelManagedReady(string reason)
@@ -1064,13 +1091,19 @@ namespace CombatAI
             {
                 // Normal spar-style guards still interrupt a ready. An unsafe
                 // position or lost matchup cancels it without letting go into a swing.
-                string veto = ManagedAttackVeto(_forcedDuelTarget, false);
+                string veto = ManagedAttackVeto(_forcedDuelTarget, false, aligning);
+                // Their guard is on my line while a neighbour is open: drop the
+                // ready so the quick switch can take the opening.
+                if (!aligning && _managedNeighbourOpen && _brainClock - _managedAttackStartedAt > 0.35f
+                    && CoversMe(_forcedDuelTarget)) veto ??= "switch-opening";
                 if (aligning && _managedDangerousRelease) veto ??= "incoming-release";
                 if (_brainClock - _managedAttackStartedAt > ManagedGroupTactics.GroupReadyLimit) veto ??= "ready-limit";
                 if (aligning && _brainClock >= _managedAimUntil) veto ??= "aim-timeout";
                 if (veto != null)
                 {
                     if (!CancelManagedReady(veto)) return _attackDir;
+                    // Wait one planner pass so the switch can be granted.
+                    if (veto == "switch-opening") _managedAttackAfter = _brainClock + 0.35f;
                     aligning = false;
                     _forcedDuelTarget = _gfPair;
                 }
@@ -1092,6 +1125,17 @@ namespace CombatAI
                     }
                     return flags;
                 }
+                // Not the moment yet: stay loaded instead of throwing it away.
+                if (own != Agent.ActionStage.AttackRelease && ManagedAttackVeto(_duelTarget, false, true) != null
+                    && _brainClock - _managedAttackStartedAt
+                        < ManagedGroupTactics.GroupReadyLimit - ManagedGroupTactics.GroupReleaseAimSeconds)
+                {
+                    _duelState = DuelState.Windup;
+                    _duelTimer = 0f;
+                    _duelHoldSeconds = 0.05f;
+                    _feintPlanned = false;
+                    return _attackDir;
+                }
                 _managedReleaseTarget = _duelTarget;
                 _managedAimUntil = _brainClock + ManagedGroupTactics.GroupReleaseAimSeconds;
                 if (_managedDangerousRelease && own != Agent.ActionStage.AttackRelease)
@@ -1106,13 +1150,21 @@ namespace CombatAI
             return Agent.MovementControlFlag.None;
         }
 
+        private bool CoversMe(Agent enemy)
+        {
+            if (!CombatLive(enemy)) return false;
+            Agent.ActionStage stage = enemy.GetCurrentActionStage(1);
+            Vec2 to = Agent.Position.AsVec2 - enemy.Position.AsVec2;
+            return (stage == Agent.ActionStage.Defend || stage == Agent.ActionStage.DefendParry)
+                && to.LengthSquared > 0.0001f
+                && Vec2.DotProduct(FlatUnit(ViewFacingOf(enemy)), to.Normalized()) >= 0.6f;
+        }
+
         internal bool CanTakeTemporaryAttack(Agent target)
         {
             if (_nmReturningToLine || !CombatLive(target) || _duelState != DuelState.Approach
                 || _defCommitState != 0 || _dodgeTime > 0f || DodgeOwnsBody
-                || _duelTimer < ThinkDelayVs(target) || _brainClock < _nextInitiateAt
-                || _brainClock < _watchUntil || _brainClock < _managedAttackAfter || _managedPriorityMove
-                || _managedDangerousRelease || !MayInitiate(target, false, requireCommitment: false))
+                || _brainClock < _watchUntil || _managedDangerousRelease || !MayInitiate(target, false, requireCommitment: false))
                 return false;
             Agent.ActionStage own = Agent.GetCurrentActionStage(1);
             if (own == Agent.ActionStage.AttackReady || own == Agent.ActionStage.AttackQuickReady
@@ -1122,8 +1174,8 @@ namespace CombatAI
             float distance = to.Length;
             Vec2 face = Agent.LookDirection.AsVec2;
             Vec2 pressure = _managedPressure == target ? Vec2.Zero : ManagedPressureOffset();
-            return distance <= MeleeReach() && distance > 0.01f
-                && face.LengthSquared > 0.0001f && Vec2.DotProduct(face.Normalized(), to / distance) >= 0.65f
+            return distance <= MeleeReach() * 1.15f && distance > 0.01f
+                && face.LengthSquared > 0.0001f && Vec2.DotProduct(face.Normalized(), to / distance) >= 0.3f
                 && ReleaseExposure(target, MeleeReach()) <= 0.24f
                 && ManagedGroupTactics.GroupViewSafe(ToPoint(face), ToPoint(to), ToPoint(pressure));
         }
@@ -1865,7 +1917,9 @@ namespace CombatAI
             _gpairWall = -1f; _gpairBody = -1f;
             _pairWantsMove = false;
             _nmFacingDir = FromPoint(station.Forward);
-            _nmReturningToLine = station.Mode == ManagedBattleLine.Mode.Regroup;
+            // An enemy already in reach is fought, not walked away from.
+            _nmReturningToLine = station.Mode == ManagedBattleLine.Mode.Regroup
+                && !(hasTarget && pd <= reach * ManagedGroupTactics.GroupStartReach);
             var self = ToPoint(pos);
             var contact = ToPoint(vPos);
             Vec2 step = FromPoint(_managedLineKeeper.Step(station, _brainClock, Agent.Index, self, contact, hasTarget,
@@ -1982,7 +2036,9 @@ namespace CombatAI
 
         private Vec2 FollowGroupOrder(ManagedGroupCoordination.Order order, Vec2 pos)
         {
-            _nmReturningToLine = order.Stage == ManagedGroupCoordination.Phase.Rejoin;
+            _nmReturningToLine = order.Stage == ManagedGroupCoordination.Phase.Rejoin
+                && !(CombatLive(_gfPair) && (_gfPair.Position.AsVec2 - Agent.Position.AsVec2).Length
+                    <= MeleeReach() * ManagedGroupTactics.GroupStartReach);
             _nmFacingDir = FromPoint(order.Forward);
             Vec2 step = FromPoint(order.Goal) - pos;
             float d = step.Length;

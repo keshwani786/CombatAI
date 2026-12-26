@@ -170,7 +170,7 @@ namespace CombatAI
                 else if (!line.HasAllies) return false;
                 else if (readyThreat)
                 {
-                    if (distance > reach * 0.83f || Point.Dot(aim, line.Forward) < 0.35f) return false;
+                    if (distance > reach * 0.9f || Point.Dot(aim, line.Forward) < 0.35f) return false;
                     step = aim * -Math.Min(0.32f, reach * 0.97f - distance);
                     move = ExchangeMove.GiveGround;
                 }
@@ -185,8 +185,8 @@ namespace CombatAI
                     }
                     else
                     {
-                        if (distance < reach * 0.9f) return false;
-                        step = aim * Math.Min(0.4f, distance - reach * 0.78f);
+                        if (distance < reach * 0.96f) return false;
+                        step = aim * Math.Min(0.4f, distance - reach * 0.82f);
                         move = ExchangeMove.Press;
                     }
                 }

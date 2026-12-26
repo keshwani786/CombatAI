@@ -760,6 +760,9 @@ namespace CombatAI
                     || (arena && !CombatAiState.ArenaRoster.Contains(agent.Index))) continue;
                 if (!IsTargetValid(agent, t, mission, arena)) continue;
                 claimCount[t.Index] = claimCount.TryGetValue(t.Index, out int c) ? c + 1 : 1;
+                int primary = ManagedSuggestCommit.CommittedTarget(agent.Index, t.Index);
+                if (primary != t.Index)
+                    claimCount[primary] = claimCount.TryGetValue(primary, out int held) ? held + 1 : 1;
             }
             foreach (KeyValuePair<int, int> claim in claimCount)
                 if (claim.Value >= 2) pileTargets.Add(claim.Key);
@@ -811,11 +814,19 @@ namespace CombatAI
                     && agentById.TryGetValue(targetId, out Agent foe)
                     ? mission.GetMissionBehavior<CombatAiMissionBehavior>()?.ReleaseExposure(actor, foe, ReachOf(actor)) ?? 0f : 0f,
                 LineFit = GroupLedCharge ? _groupOrders.LineFit : (Func<int, int, int>)null,
-                Exposed = (actorId, targetId) => agentById.TryGetValue(actorId, out Agent actor)
-                    && agentById.TryGetValue(targetId, out Agent foe)
-                    && targets.TryGetValue(foe, out Agent busyWith) && busyWith != null && busyWith != actor
-                    && Vec2.DotProduct(foe.LookDirection.AsVec2.Normalized(),
-                        (actor.Position.AsVec2 - foe.Position.AsVec2).Normalized()) < 0f,
+                Exposed = (actorId, targetId) =>
+                {
+                    if (!agentById.TryGetValue(actorId, out Agent actor)
+                        || !agentById.TryGetValue(targetId, out Agent foe)) return false;
+                    Agent.ActionStage stage = foe.GetCurrentActionStage(1);
+                    return ManagedGroupTactics.Opening(
+                        stage == Agent.ActionStage.Defend || stage == Agent.ActionStage.DefendParry,
+                        stage == Agent.ActionStage.AttackReady || stage == Agent.ActionStage.AttackQuickReady
+                            || stage == Agent.ActionStage.AttackRelease,
+                        targets.TryGetValue(foe, out Agent busyWith) && busyWith == actor,
+                        Vec2.DotProduct(foe.LookDirection.AsVec2.Normalized(),
+                            (actor.Position.AsVec2 - foe.Position.AsVec2).Normalized()));
+                },
                 Log = line => { if (McLog.Mode >= 1) McLog.Emit(line); }
             };
             foreach (KeyValuePair<int, List<ActorSnapshot>> teamPair in teams)

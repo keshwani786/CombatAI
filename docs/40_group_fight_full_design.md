@@ -334,30 +334,20 @@ preference, a centralized pass resolves conflicts:
 
 ## 12. The temporary quick switch
 
-One deliberate exception to commitment stability exists: the brief
-opportunistic switch. If the committed opponent is hiding behind a held
-block — untouchable for the moment — or if a neighboring enemy is wide open
-(busy with someone else, unable to guard), the fighter may take one fast
-swing at the alternative and come back.
+A fighter may take one fast swing at a neighbour of his opponent and come
+back. The trigger is an **opening**: an enemy beside the target whose guard is
+raised somewhere else, who is swinging at somebody else, or who is simply
+looking away; or the target himself holding a block that cannot be got round.
 
-The rules are strict:
-
-- never while the fighter's own swing is in flight;
-- the alternative must be close — within easy reach — and preferably a free
-  enemy, so the switch does not create a pile;
-- the window is short — about two and a half seconds — and ends immediately
-  if the hit lands, the target becomes invalid, or the window expires;
-- afterwards there is a cooldown of several seconds;
-- the primary commitment is reserved throughout — the rest of the team still
-  treats it as covered, so the switch does not cascade into retargeting;
-- returning to the primary is part of the switch, not a new decision.
-
-The key insight behind this design is that the quick switch is a *bounded
-individual action*, not a coordinated maneuver. An earlier version let the
-combat layer demand switches through the planner; it created oscillating
-2v1 piles that tore stable fights apart dozens of times per round. In the
-current design the switch is a small deviation with a guaranteed return,
-which is why it can be allowed at all.
+- The fighter reads every enemy within reach, not only his own: who is
+  blocking, who is loading, who is swinging, and at whom.
+- If he is already loaded and his opponent's guard is on his line while a
+  neighbour is open, he drops the ready into a guard and takes the opening.
+- It is one swing. After it, hit or not, he returns to his opponent. A short
+  cooldown separates switches.
+- **Teammates are told it is a switch.** The original opponent stays claimed
+  for the whole excursion, so nobody abandons their own matchup to pick up a
+  man who only looks free.
 
 ## 13. What targeting deliberately does not do
 
@@ -459,21 +449,19 @@ nearly everything except answering an immediate attacker. A fighter who is
 back with the group is worth two alone; this is also why targeting grades
 down far chases, so separations rarely happen in the first place.
 
-## 18. Relief and rotation within the line
+## 18. Relief and reserves within the line
 
-Because the line is shared, individual trouble becomes collective business:
+Because the line is shared, one fighter's trouble is visible to the rest:
 
-- A fighter under sustained 2v1 pressure is visible to his neighbors. The
-  nearest free or winning neighbor shifts laterally toward him — relief
-  arrives along the line, not by someone charging across the field.
-- A badly outmatched fighter — low health, shaken, or simply losing — can
-  rotate: he yields depth, a healthier neighbor or a reserve steps into the
-  matchup, and he recovers behind the line. Rotation is slow and deliberate;
-  mid-swing it is impossible.
-- Reserves — fighters in hold with no valid matchup — stand a step behind
-  the line near the center of trouble, ready to rotate in or reinforce a
-  collapsing section. They are the line's depth, and they are why the
-  sharing cap in targeting does not waste manpower.
+- A fighter under 2v1 pressure draws help from a free or winning neighbour,
+  who shifts along the line rather than charging across the field.
+- When the line has more men than the enemy front has room for, the surplus
+  waits a step behind and wraps round or fills in as places open.
+- A fighter with no valid matchup holds, watches and defends instead of
+  piling onto a fight that already has two.
+
+Swapping out a wounded or losing fighter is not part of the design today: the
+line does not look at health.
 
 ## 19. The line versus the pinch
 
@@ -513,19 +501,18 @@ position.
 
 ## 21. Where a fighter wants to stand
 
-In an ordinary one-on-one fight within the line, the ideal standing position
-is:
+In an ordinary fight the ideal position is:
 
-- at a comfortable striking distance from the opponent — roughly most of
-  weapon reach away, not pressed against him;
-- roughly abreast of line neighbors, as in Part IV;
-- with no second enemy behind or beside the fighter outside his view;
+- about nine tenths of weapon reach from the opponent: far enough not to
+  crowd him, close enough that the swing lands without a chase. A coordinated
+  push closes to about four fifths;
+- never body to body with any enemy, the target included;
+- roughly abreast of line neighbours;
+- with no second enemy behind or beside him outside his view;
 - close to friends rather than isolated.
 
-When the matchup is favorable — the opponent retreats or is overwhelmed —
-the fighter closes in, pressing toward the opponent rather than waiting at
-reach. When the matchup is unfavorable or the opponent is holding a threat,
-the fighter gives a little ground — within the budget described in Part IV.
+A favourable fight is pressed; a loaded threat is given a little ground,
+within the budget described in Part IV.
 
 ## 22. Pressure repositioning: the 2v1 escape
 
@@ -649,41 +636,38 @@ correct in a duel can be suicide in a melee.
 
 ## 27. When the fighter attacks
 
-An attack starts only when all of these hold:
+The governing fact: **until the release, an attack can be dropped into a block
+at any moment.** Loading, holding and feinting therefore cost almost nothing,
+and the design is generous with them and strict only with the release.
 
-- **The matchup is stable.** No attack begins while the commitment itself
-  is in question, while a defensive emergency is unresolved, or while the
-  fighter is mid-repositioning under pressure with nowhere safe to swing
-  from. A fighter sliding out of a pinch does not start swings at his old
-  opponent from the middle of the slide.
-- **The opponent is reachable.** In range or nearly so — attacks begin in
-  range or as the natural culmination of closing, never as a hope that the
-  opponent will still be there.
-- **The swing will not expose the fighter's back beyond tolerance.** Aiming
-  at the committed opponent turns the fighter a certain way; if that turn
-  opens the back to a close, live threat, the attack is vetoed. This check
-  — "who hits me if I commit to this swing?" — is the single most important
-  attack gate in group combat and has no equivalent in dueling.
-- **The moment is right** — the ordinary duel logic of timing, openings,
-  and initiative, including the tempo rules that prevent perpetual
-  hesitation and perpetual aggression alike.
+- **To load:** the opponent is the committed one, within about one and a third
+  weapon reaches and roughly in front, and no swing is landing on the fighter
+  right now. Stepping, adjusting position or finding a better angle does not
+  forbid it.
+- **While loaded:** feet and camera are free. The fighter keeps moving for
+  position and keeps watching threats. He cancels only if the matchup is lost,
+  the opponent gets well out of range, or he must turn to defend.
+- **To release:** the opponent is actually in reach, the swing will not turn
+  the fighter's back on a close enemy, and nearby pressure stays in view. If
+  any of these fails he does not throw the attack away; he stays loaded and
+  waits for the moment, up to a couple of seconds.
 
-An attack veto is silent and cheap: the fighter simply does not start, and
-the next frame asks again. Vetoes are never answered by retargeting — only
-by waiting, repositioning, or defending.
+**What the neighbours are doing sets the temper.** An opening nearby means
+press: the pause before the next attack shrinks. Two or more swings loaded at
+the fighter means patience: the pause grows. Being outnumbered is not by
+itself a reason to stop attacking.
 
-## 28. The attack itself
+## 28. Holds, feints and falling for them
 
-Once begun, an attack is committed physics: the windup, the release, the
-follow-through. In-flight attacks are sacred — nothing interrupts them,
-nothing retargets them, exactly as in the targeting rules. If the world
-changes during the swing, the response comes *after*: in the recovery, in
-the guard that follows, in the next positioning decision.
+Held attacks and feints are a normal part of group fighting, not an exception:
+roughly a third of attacks are held and a little under a third are feints,
+with up to two redirects. They are performed with the camera free, so the
+fighter keeps watching the fight around him while he baits.
 
-Held attacks — windups deliberately paused to bait — are part of the
-vocabulary. They are used sparingly, because a held attack is also a held
-vulnerability in a melee, and the same exposure logic that gates starting
-an attack also weighs holding one.
+Fighters also **fall for them**. Facing a long hold, a fighter will often
+flinch into a block; facing a feint, his guard often goes to the faked line
+and stays there for a moment. That moment is deliberate: it is the opening
+the man loading, or his neighbour, can see and strike.
 
 ## 29. Defense: blocking without abandoning the fight
 
@@ -807,23 +791,22 @@ only then reproduced in the simulator.
 
 ## 36. Current measured state
 
-As of the current build, in the simulator's standard scenarios:
+The last live session before these changes showed fighters far too passive:
+most attacks that had been started were cancelled because the feet wanted to
+move, an outnumbered fighter paused for seconds after each swing, and quick
+switches almost never happened.
 
-- Line cohesion (time spent abreast of neighbors) is above ninety percent
-  in even-line battles.
-- Rear exposure — a close enemy in the deep rear arc — is down to a few
-  percent of fighter-time, from roughly a quarter of fighter-time before
-  the pressure-repositioning design.
-- The cost of the new caution is measurable: fighters spend somewhat less
-  time in reach of an opponent than before, and commitment churn has
-  increased in crowded battles — instability the design does not want, now
-  visible in the metrics.
+After the changes, in the simulator over the same scenarios:
 
-Live testing has confirmed: the movement system works (fighters genuinely
-step, turn, and reposition), threat awareness fires early enough to act,
-and rear approaches now produce sliding repositioning rather than blind
-turns. Live testing has not yet confirmed the newest joint step-and-look
-build at the time of writing — that is the immediate next validation.
+- swings roughly 1.7 times as many in an 8 against 8 line and 2.4 times as
+  many in a scattered 20 against 20;
+- feints around three to five times as many, and fighters now fall for them;
+- landed quick switches up by about ten times in the large fights;
+- time in reach about level in the 8 against 8, and up in the 20 against 20;
+- a close enemy behind a fighter remains rare, at a few percent of the time.
+
+The simulator does not model damage or animation. **These changes have not yet
+been tried in the game.**
 
 ## 37. Known limitations and open problems
 

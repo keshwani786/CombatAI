@@ -18,7 +18,7 @@ namespace CombatAI
         private const float FrontRange = 14f;
         private const float FrontDepth = 2.5f;
         private const float MinSpacing = 1.05f, MaxSpacing = 1.6f;
-        private const float StandoffFactor = 0.82f;
+        private const float StandoffFactor = 0.86f;
         private const float PressureLimit = 10f;
         private const float GiveBudget = 1.6f;
         private const float LoneRange = 2.6f;

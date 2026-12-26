@@ -1098,8 +1098,8 @@ namespace CombatAI
         // miss rate is measurable.
         // ------------------------------------------------------------------
         private const float GroupFeintWindowSeconds = 1.5f;   // rolling window the cancel count covers
-        private const float GroupFeintCancelPenalty = 0.12f;  // -p per observed cancel inside the window
-        private const float GroupFeintCancelPenaltyMax = 0.36f;
+        private const float GroupFeintCancelPenalty = 0.22f;  // -p per observed cancel inside the window
+        private const float GroupFeintCancelPenaltyMax = 0.5f;
         private const float GroupSideBlockFactor = 0.60f;     // non-locked attacker's release: pass p x0.60
         private const int MaxGblockLogs = 400;
         private static int _gblockLogCount;

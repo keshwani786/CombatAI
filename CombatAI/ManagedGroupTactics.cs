@@ -159,10 +159,10 @@ namespace CombatAI
                 }
                 if (distance > reach)
                 {
-                    Point goal = ContactGoal(target - offset.Unit * (reach * 0.7f), target, reach * 0.74f);
+                    Point goal = ContactGoal(target - offset.Unit * (reach * 0.8f), target, reach * 0.84f);
                     // A lane on the other side of the enemy is not a route through them.
                     if (Point.Dot(goal - target, offset) >= 0f)
-                        goal = target - offset.Unit * (reach * 0.7f);
+                        goal = target - offset.Unit * (reach * 0.8f);
                     return goal;
                 }
                 if (!HasAllies || Rejoining) return position;
@@ -180,9 +180,13 @@ namespace CombatAI
 
         internal const float ExchangeRecoverSeconds = 0.15f;
         internal const float QuickAttackHoldSeconds = 0.05f;
-        internal const float HoldBiteAfterSeconds = 0.43f;
-        internal const float HoldBiteChance = 0.45f;
-        internal const float HoldBiteGuardSeconds = 0.24f;
+        internal const float HoldBiteAfterSeconds = 0.35f;
+        internal const float HoldBiteChance = 0.65f;
+        internal const float HoldBiteGuardSeconds = 0.45f;
+        internal const float FeintBiteChance = 0.55f;
+        internal const float FeintShare = 0.30f;
+        internal const float HeldShare = 0.35f;
+        internal const float LongHoldCap = 1.2f;
         internal const float TemporarySideSurprise = 0.12f;
         internal static bool GroupUsesHeldAttack(double roll) => roll >= 0.55;
         internal static float NormalAttackHold(float roll) => 0.15f + roll * 0.25f;
@@ -196,14 +200,30 @@ namespace CombatAI
 
         internal static float LocalMatchupRange(float reach) => Math.Max(3.25f, 2f * reach);
 
-        internal const float GroupReleaseAimDot = 0.92f;
-        internal const float GroupReleaseAimSeconds = 0.28f;
-        internal const float GroupReadyLimit = 1.35f;
+        internal const float GroupReleaseAimDot = 0.9f;
+        internal const float GroupReleaseAimSeconds = 0.45f;
+        internal const float GroupReadyLimit = 2.2f;
+        // Loading, holding and feinting are free (a block cancels them), so
+        // they may start and stay loaded from farther out than a release.
+        internal const float GroupStartReach = 1.35f;
+        internal const float GroupHoldReach = 1.6f;
 
-        internal static float GroupResetSeconds(int id) => 0.85f + (id % 11) * 0.04f;
+        internal static float GroupResetSeconds(int id) => 0.3f + (id % 11) * 0.025f;
+
+        // Is this enemy open to a strike from me? facingDot is how squarely
+        // it looks at me. A guard raised elsewhere, a swing at somebody else
+        // or simply looking away all leave my line uncovered.
+        internal static bool Opening(bool guarding, bool attacking, bool aimedAtMe, float facingDot)
+            => guarding ? facingDot < 0.6f
+                : !aimedAtMe && facingDot < (attacking ? 0.6f : 0.25f);
+
+        // Scales the pause between attacks: press an open enemy, stay patient
+        // while two or more swings are loaded at me.
+        internal static float Tempo(int swingsAtMe, bool opening)
+            => swingsAtMe >= 2 ? 1.5f : opening ? 0.35f : swingsAtMe == 0 ? 0.6f : 1f;
 
         internal static float GroupStandoff(float reach, bool pushing)
-            => reach * (pushing ? 0.75f : 0.86f);
+            => reach * (pushing ? 0.8f : 0.89f);
 
         internal static float GroupAttentionScore(float distance, float range, float viewDot, bool aimed,
             float closingSpeed, float enemyDot, bool dangerousRelease)

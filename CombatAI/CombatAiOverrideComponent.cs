@@ -547,7 +547,8 @@ namespace CombatAI
         private int _defCommitState;            // 0=none 1=armed(waiting commitAt) 2=holding the read
         private int _groupHoldBiteTarget = -1;
         private bool _groupHoldBiteRolled;
-        private float _groupHoldBiteUntil;
+        private float _groupHoldBiteUntil, _feintBiteUntil;
+        private Agent.UsageDirection _fakedDirection;
         private Agent.MovementControlFlag _defCommitFlag;
         private float _defCommitAt;             // ready-elapsed when the committed block starts
         private float _noAttackElapsed;         // time since target left all attack stages
@@ -1658,7 +1659,13 @@ namespace CombatAI
                 && pStage != Agent.ActionStage.AttackReady
                 && pStage != Agent.ActionStage.AttackQuickReady
                 && pStage != Agent.ActionStage.AttackRelease)
+            {
                 NoteGroupCancelEdge(target);
+                if (managedGroup && DuelRng.NextDouble() < ManagedGroupTactics.FeintBiteChance)
+                    _feintBiteUntil = _brainClock + ManagedGroupTactics.HoldBiteGuardSeconds;
+            }
+            if (pStage == Agent.ActionStage.AttackReady || pStage == Agent.ActionStage.AttackQuickReady)
+                _fakedDirection = target.GetCurrentActionDirection(1);
             _prevPlayerStage = pStage;
             // Track how long the TARGET has been holding (not releasing) an
             // attack. Session 34: the count now SURVIVES their feint-cancel
@@ -2368,8 +2375,10 @@ namespace CombatAI
                     // sometimes a strafe-in (rolled in EnterApproach).
                     // 4ab: native parks just outside our reach in the group
                     // fight -- a small slack lets the swing step-in close it.
-                    float reachSlack = _steerGroup && CombatAiState.GroupNativeTarget
-                        && CombatAiState.GfNativemove ? GroupReachSlack : 0f;
+                    float reachSlack = managedGroup
+                        ? MeleeReach() * (ManagedGroupTactics.GroupStartReach - 1f)
+                        : _steerGroup && CombatAiState.GroupNativeTarget
+                            && CombatAiState.GfNativemove ? GroupReachSlack : 0f;
                     if (flatDist > MeleeReach() + reachSlack)
                     {
                         // ai79: native parks agents at ITS engagement distance,
@@ -2447,6 +2456,11 @@ namespace CombatAI
                         return _attackDir;
                     }
 
+                    // Fell for a feint: the guard goes up on the faked line
+                    // for a moment, which is the opening others can use.
+                    if (managedGroup && _brainClock < _feintBiteUntil && !ownInAttack)
+                        return BlockFlagVs(target, _fakedDirection);
+
                     if (pStage == Agent.ActionStage.AttackReady || pStage == Agent.ActionStage.AttackQuickReady)
                     {
                         if (managedGroup && !target.IsMainAgent && !ownInAttack
@@ -2473,13 +2487,13 @@ namespace CombatAI
                         // Session 34 spec: concede the ~1-1.5s grace but don't
                         // go passive -- press IN until contact; once touching,
                         // stop driving into them and hold the band.
-                        if (_playerReadyElapsed < _playerReadyGrace)
+                        if (_playerReadyElapsed < (managedGroup ? 0.3f * ManagedTempo : _playerReadyGrace))
                             return flatDist > 0.5f ? Agent.MovementControlFlag.Forward : ApproachMoveFor(flatDist);
                         // Grace spent and they're STILL holding: half the time
                         // keep shoving a beat longer (the push makes THEM
                         // commit -- block / release / back-pedal) instead of
                         // racing a release into theirs.
-                        if (!_pushRolled)
+                        if (!_pushRolled && !managedGroup)
                         {
                             _pushRolled = true;
                             if (DuelRng.NextDouble() < 0.5f)
@@ -2504,7 +2518,7 @@ namespace CombatAI
                     // caution (the player-chain gates in MayInitiate already
                     // keep us from swinging into a windup) -- it made the AI
                     // passive for no reason the player could see.
-                    float effThink = ThinkDelayVs(target);
+                    float effThink = ThinkDelayVs(target) * (managedGroup ? ManagedTempo : 1f);
                     if (_duelTimer >= effThink && MayInitiate(target, false))
                     {
                         if (!GroupCanStartAttack(target))
@@ -2989,7 +3003,7 @@ namespace CombatAI
                     break;
                 case DuelAttackKind.Held:
                     _duelHoldSeconds = MathF.Max(0.05f, ManagedGroupTactics.LongAttackHold((float)DuelRng.NextDouble()) * FightScript.WindowScale);
-                    if (managed) _duelHoldSeconds = MathF.Min(_duelHoldSeconds, 0.68f);
+                    if (managed) _duelHoldSeconds = MathF.Min(_duelHoldSeconds, ManagedGroupTactics.LongHoldCap);
                     break;
                 case DuelAttackKind.Feint:
                     _feintPlanned = true;
@@ -3014,8 +3028,9 @@ namespace CombatAI
             if (ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission))
             {
                 double roll = DuelRng.NextDouble();
-                if (!CombatAiState.GfNofeint && roll < 0.16) return DuelAttackKind.Feint;
-                return roll < 0.34 && roll >= 0.16 ? DuelAttackKind.Held : DuelAttackKind.Normal;
+                if (!CombatAiState.GfNofeint && roll < ManagedGroupTactics.FeintShare) return DuelAttackKind.Feint;
+                return roll < ManagedGroupTactics.FeintShare + ManagedGroupTactics.HeldShare
+                    ? DuelAttackKind.Held : DuelAttackKind.Normal;
             }
             // 4w gtnative group: NO feints -- normal/held only (55/45).
             if (GroupNoFeint)
@@ -3610,7 +3625,7 @@ namespace CombatAI
         // a third in a crowded fight is how a fighter eats a neighbour's swing.
         private const int MaxGroupFeints = 2;
         private bool GroupNoFeint => ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission)
-            ? CombatAiState.GfNofeint || _feintChain >= 1
+            ? CombatAiState.GfNofeint || _feintChain >= MaxGroupFeints
             : (CombatAiState.GroupFightMode
             && CombatAiState.GroupNativeTarget && !Agent.IsMainAgent
             && (CombatAiState.GfNofeint || _feintChain >= MaxGroupFeints));
@@ -7299,7 +7314,8 @@ namespace CombatAI
             // 4w gtnative group (gap): a mandatory breathe between swings.
             // 4z: only the DEFENDER really waits (U(2.0,3.8)); everyone else
             // gets a token gap (U(0,0.3)) so the whole line stays aggressive.
-            if (afterOurSwing && GroupGap)
+            if (afterOurSwing && GroupGap
+                && !ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission))
             {
                 float gMin = _gfDefenderActive ? DefenderGapMin : GroupAttackGapMin;
                 float gMax = _gfDefenderActive ? DefenderGapMax : GroupAttackGapMax;

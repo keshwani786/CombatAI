@@ -342,7 +342,7 @@ namespace CombatAI
                 float clearance = Math.Min(ea.Length, eb.Length);
                 candidate = default;
                 if (delta.Length > 0.01f && Math.Min(clearance, Math.Min(ma.Length, mb.Length))
-                    < Math.Min(0.76f, nearest - 0.06f))
+                    < Math.Min(0.92f, nearest - 0.06f))
                     return float.NegativeInfinity;
 
                 Point preferred = delta.Length > 0.01f ? delta.Unit * -1f : look;
@@ -469,7 +469,7 @@ namespace CombatAI
                 threat, hasThreat, guard, reach, urgent)) return false;
             Point a = target - map.Position, b = threat - map.Position;
             Point afterTarget = target - at, afterThreat = threat - at;
-            if (hasTarget && afterTarget.Length < Math.Min(0.68f * reach, a.Length - 0.04f)) return false;
+            if (hasTarget && afterTarget.Length < Math.Min(0.8f * reach, a.Length - 0.04f)) return false;
             if (hasTarget && afterTarget.Length < a.Length && afterTarget.Length <= 1.15f * reach
                 && map.ReleaseExposure(at, targetId, target, reach) > Math.Max(0.24f,
                     map.ReleaseExposure(map.Position, targetId, target, reach) + 0.12f))
@@ -526,9 +526,9 @@ namespace CombatAI
                 && (rearPressure || a.Length <= 1.5f * reach) && b.Length <= 2f * reach;
             float spread = pressured ? Point.Dot(a.Unit, b.Unit) : 1f;
             bool same = Active && targetId == _targetId && threatId == _threatId;
-            bool crowded = a.Length >= 0.01f && a.Length < 0.68f * reach;
+            bool crowded = a.Length >= 0.01f && a.Length < 0.8f * reach;
             bool crowdsTarget = a.Length >= 0.01f && a.Length <= 1.5f * reach && formation.Length > 0.1f
-                && (a - formation).Length < Math.Min(0.68f * reach, a.Length - 0.04f);
+                && (a - formation).Length < Math.Min(0.8f * reach, a.Length - 0.04f);
             bool blindSide = pressured && spread < 0.15f && b.Length <= 1.4f * reach
                 && map.Look.Length > 0.01f && Point.Dot(map.Look.Unit, b.Unit) < 0.17f;
             bool stepsIntoPinch = pressured && formation.Length > 0.1f && spread < 0.2f
@@ -556,7 +556,7 @@ namespace CombatAI
                 Point at = origin + delta;
                 Point toTarget = target - at, toThreat = threat - at;
                 float clearance = pressured ? Math.Min(toTarget.Length, toThreat.Length) : toTarget.Length;
-                if (clearance < Math.Min(0.75f, nearest - 0.06f)
+                if (clearance < Math.Min(0.92f, nearest - 0.06f)
                     || hasLine && (at - lineSlot).Length > leash) return float.NegativeInfinity;
                 float releaseRisk = map.ReleaseExposure(at, targetId, target, reach);
                 if (toTarget.Length < targetDistance - 0.04f && releaseRisk > Math.Max(0.24f, exposure + 0.12f))

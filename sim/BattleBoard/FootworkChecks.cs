@@ -198,7 +198,7 @@ namespace BattleBoard
                 default, _ => true, out _), "visible side threat caused unnecessary repositioning");
             Check(!SpatialFootwork.CanTakeStep(map, north * 0.6f, sideTarget, true, sideThreat, true, 1.55f),
                 "press was allowed to close into the side threat's strike range");
-            Check(SpatialFootwork.CanTakeStep(map, east * 0.2f, sideTarget, true, sideThreat, true, 1.55f),
+            Check(SpatialFootwork.CanTakeStep(map, east * 0.1f, sideTarget, true, sideThreat, true, 1.55f),
                 "a clear short press that keeps reach and view was rejected");
             map.ClearOccupancy();
             var swingTarget = east * 2f;
