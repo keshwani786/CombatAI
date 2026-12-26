@@ -239,8 +239,14 @@ namespace BattleBoard
                 // external claims: the player's focus counts as one allied claim
                 var external = new Dictionary<int, int>();
                 Fighter player = w.PlayerId >= 0 ? w.ById(w.PlayerId) : null;
+                int playerFight = -1;
                 if (player != null && player.Alive && player.Team == team && PlayerFocus.Target >= 0)
+                {
                     external[PlayerFocus.Target] = 1;
+                    if (w.ById(PlayerFocus.Target) is Fighter foe && foe.Alive
+                        && (player.Pos - foe.Pos).Length() <= 1.05f * Fighter.Reach)
+                        playerFight = foe.Id;
+                }
 
                 F[] fighters = new F[members.Count];
                 for (int i = 0; i < members.Count; i++)
@@ -270,7 +276,7 @@ namespace BattleBoard
                 }
 
                 int[] picks = ManagedSuggestCommit.Commit(fighters, external, _pressuredFor,
-                    _loneEnemies, w.Now, context, null);
+                    _loneEnemies, w.Now, context, null, playerFight);
                 plans.Add((members, fighters, picks));
             }
             // Both teams plan from the same pre-publication commitments.

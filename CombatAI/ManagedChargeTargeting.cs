@@ -926,9 +926,14 @@ namespace CombatAI
                 int[] picks;
                 if (CombatAiState.ManagedSuggestCommit)
                 {
+                    Agent player = mission.MainAgent;
+                    int playerFight = GroupLedCharge && player?.Team?.TeamIndex == teamPair.Key
+                        && targets.TryGetValue(player, out Agent foe) && foe != null
+                        && (player.Position.AsVec2 - foe.Position.AsVec2).Length <= 1.05f * ReachOf(player)
+                        ? foe.Index : -1;
                     picks = ManagedSuggestCommit.Commit(fightersByTeam[teamPair.Key],
                         external ?? new Dictionary<int, int>(), _pressuredFor, _loneEnemies, now,
-                        commitmentContext, StruckSince);
+                        commitmentContext, StruckSince, playerFight);
                 }
                 else
                 {

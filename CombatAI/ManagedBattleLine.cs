@@ -20,6 +20,7 @@ namespace CombatAI
         private const float MinSpacing = 1.05f, MaxSpacing = 1.6f;
         private const float StandoffFactor = 0.86f;
         private const float PressureLimit = 10f;
+        private const float GiveStep = 0.7f;
         private const float GiveBudget = 1.6f;
         private const float LoneRange = 2.6f;
 
@@ -117,7 +118,7 @@ namespace CombatAI
 
         private sealed class Memory
         {
-            public Point Forward, Position, Velocity;
+            public Point Forward, Position, Velocity, BackingFrom;
             public float Pressure, BackingUntil, Given, SlotSide;
             public bool Seen, HasSlot, LineOn, Shaken;
             public int Anchor = -1;
@@ -341,7 +342,9 @@ namespace CombatAI
                 // Far out, stride toward the place; close in, advance with the line.
                 float stride = smooth - Depth(u) > 3f ? 2.5f : 1.2f;
                 float depth = Clamp(smooth, Depth(u) - 0.7f, Depth(u) + stride);
-                if (backing) depth = Math.Min(depth, Depth(u) - 0.7f);
+                // Anchor this step to where it began, not to the fighter's
+                // latest position, or each map update orders another retreat.
+                if (backing) depth = Math.Min(Depth(u), Point.Dot(memory.BackingFrom, forward) - GiveStep);
                 else if (backingNeighbours > 0 && memory.Given < GiveBudget)
                 {
                     // The fighters beside a retreating friend give a little with him.
@@ -378,10 +381,11 @@ namespace CombatAI
             else memory.Pressure = Math.Max(0f, memory.Pressure - 3f * dt);
             if (u.Shaken && !memory.Shaken && engaged) memory.Pressure += 1f + 4f * Next(ref memory.Random);
             memory.Shaken = u.Shaken;
-            if (memory.Pressure < PressureLimit) return;
+            if (memory.Pressure < PressureLimit || now < memory.BackingUntil) return;
             memory.Pressure = 0f;
             if (memory.Given >= GiveBudget) return;
             memory.Given += 0.8f;
+            memory.BackingFrom = u.Position;
             memory.BackingUntil = now + 0.6f + 0.6f * Next(ref memory.Random);
         }
 

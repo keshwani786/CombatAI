@@ -34,6 +34,23 @@ internal static class SuggestionTests
 
     internal static int Run()
     {
+        Test("player support fills an idle melee slot without taking other matchups", () =>
+        {
+            var claims = new Dictionary<int, int> { { 10, 1 } };
+            int[] Pick(int focus, params F[] fighters)
+                => Commit.Commit(fighters, claims, NoPressure, NoLone, 10f, null, null, focus);
+            F idle = Fighter(1, -1, Option(10, 1.4f));
+            F closer = Fighter(2, -1, Option(10, 1.3f));
+            F tooFar = Fighter(3, -1, Option(10, 2.1f));
+            Check(Pick(-1, idle)[0] < 0, "an unrelated external claim was treated as the player's fight");
+            Check(Pick(10, tooFar)[0] < 0, "the support rule pulled a fighter in from out of reach");
+            int[] picks = Pick(10, idle, closer);
+            Check(picks[0] < 0 && picks[1] == 10, "exactly one teammate should take the ready fight");
+            closer.Current = 10;
+            Check(Pick(10, idle, closer)[1] == 10, "the teammate dropped the fight on the next pass");
+            F engaged = Fighter(4, 11, Option(10, 1.3f), Option(11, 1.4f, incoming: true));
+            Check(Pick(10, engaged)[0] == 11, "support displaced a live matchup");
+        });
         Test("line footwork spends a short step on an opening and never steps during release or guard", () =>
         {
             var east = new Tactics.Point(1f, 0f);
@@ -1103,6 +1120,27 @@ internal static class SuggestionTests
                 samples++;
             }
             Check(backing > 0 && backing < samples / 3, $"fallback ran {backing}/{samples} passes");
+        });
+        Test("refreshing the line does not move the retreat endpoint back again", () =>
+        {
+            var plan = new Groups();
+            var front = new Tactics.Frontline();
+            for (int pass = 0; pass < 100; pass++)
+            {
+                float now = pass * 0.3f;
+                var units = Row(1, 1, 0f, 0f, 3, 1.15f, pass % 2 == 0).Concat(Row(11, 2, 1.3f, 0f, 3, 1.15f)).ToList();
+                Refresh(plan, front, units, now);
+                if (!plan.TryGetOrder(2, out var start) || start.Station.Mode != ManagedBattleLine.Mode.Backing) continue;
+                var actor = units[1];
+                var moved = actor.Position - start.Station.Forward * 0.45f;
+                units[1] = new Groups.Unit(actor.Id, actor.Team, moved, actor.Reach, actor.Target);
+                Refresh(plan, front, units, now + 0.3f);
+                Check(plan.TryGetOrder(2, out var next) && next.Station.Mode == ManagedBattleLine.Mode.Backing
+                    && Tactics.Point.Dot(next.Station.Slot - start.Station.Slot, start.Station.Forward) > -0.12f,
+                    "the retreat endpoint followed the fighter backward");
+                return;
+            }
+            throw new Exception("the fixture did not trigger a retreat");
         });
         Test("an enemy at the back flags exposure without imposing a blind formation step", () =>
         {

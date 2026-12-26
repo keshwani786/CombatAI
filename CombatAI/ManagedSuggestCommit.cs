@@ -201,7 +201,7 @@ namespace CombatAI
 
         internal static int[] Commit(Fighter[] fighters, Dictionary<int, int> externalClaims,
             Dictionary<int, float> pressuredFor, HashSet<int> loneEnemies, float now,
-            CombatContext combat, Func<int, int, float, bool> struckSince)
+            CombatContext combat, Func<int, int, float, bool> struckSince, int playerFight = -1)
         {
             _logger = combat?.Log;
             int n = fighters.Length;
@@ -796,6 +796,35 @@ namespace CombatAI
                     int ally = -1;
                     if (TryFindCandidate(options[i], chosen, out Candidate hc)) ally = hc.PressuredAlly;
                     Log($"[HELP] #{f.Id} -> #{chosen} pressuredAlly={ally}");
+                }
+            }
+
+            // Leave all ordinary assignments alone. If only the player covers
+            // this enemy, one otherwise idle teammate can take the ready fight
+            // without crossing a lane or needing to move into weapon range.
+            if (playerFight >= 0 && Claims(externalClaims, playerFight) == 1 && Claims(claimed, playerFight) == 1)
+            {
+                int helper = -1;
+                float nearest = float.MaxValue;
+                for (int i = 0; i < n; i++)
+                {
+                    Fighter f = fighters[i];
+                    if (fixedPick[i] || picks[i] >= 0 || (f.Current >= 0 && f.Current != playerFight) || f.CurrentBlocked
+                        || !TryOption(options[i], playerFight, out Candidate c) || c.Distance > 1.05f * f.Reach
+                        || c.Front < 0.5f || c.Crossing != 0 || combat?.LineFit?.Invoke(f.Id, playerFight) < 0
+                        || combat?.CanPursue?.Invoke(f.Id, playerFight) == false)
+                        continue;
+                    if (f.Current != playerFight && c.Distance >= nearest) continue;
+                    helper = i;
+                    nearest = c.Distance;
+                    if (f.Current == playerFight) break;
+                }
+                if (helper >= 0)
+                {
+                    picks[helper] = playerFight;
+                    whyOf[helper] = $"commit:player-support(#{playerFight})";
+                    if (fighters[helper].Current != playerFight)
+                        Log($"[COMMIT] #{fighters[helper].Id} -> #{playerFight} reason={whyOf[helper]}");
                 }
             }
 

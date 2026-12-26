@@ -91,8 +91,32 @@ namespace BattleBoard
             Exchange.Tick(world);
             Check(a.Combat.Phase == Exchange.Stage.Feint && !a.Combat.PlantsFeet && a.Combat.Releases == 1,
                 "the fake planted the fighter or released a strike");
-            Console.WriteLine("Exchange checks passed: free loading while moving, release alignment, recovery lull, side block, rear cancel, range recheck, feint.");
+            CheckPlayerSupport();
+            Console.WriteLine("Exchange checks passed: free loading, release alignment, recovery, side block, rear cancel, range recheck, feint, and 2v1 player support.");
             return 0;
+        }
+
+        private static void CheckPlayerSupport()
+        {
+            var world = new World();
+            var targeting = new Targeting();
+            targeting.Reset();
+            var player = new Fighter(1, 1, 10f, 10f) { IsPlayer = true, Face = Vector2.UnitX };
+            var enemy = new Fighter(2, 2, 11.35f, 10f) { Committed = player.Id, Face = -Vector2.UnitX };
+            var helper = new Fighter(3, 1, 10.15f, 10.8f) { Face = Vector2.UnitX };
+            world.Agents.AddRange(new[] { player, enemy, helper });
+            world.PlayerId = player.Id;
+            targeting.MaybeRunPass(world);
+            Check(helper.Committed == enemy.Id, "the idle second attacker never got a matchup");
+            enemy.Combat.NextAttackAt = 10f;
+            for (int i = 0; i < 60 && helper.Combat.Releases == 0; i++)
+            {
+                world.Now = i / 30f;
+                helper.Face = Vector2.Normalize(enemy.Pos - helper.Pos);
+                Exchange.Tick(world);
+            }
+            Check(helper.Combat.Releases > 0 && helper.Combat.AttackTarget == enemy.Id,
+                "the second attacker had a matchup but never released a swing");
         }
 
         private static void Check(bool valid, string message)
