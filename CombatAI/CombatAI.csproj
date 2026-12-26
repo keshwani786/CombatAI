@@ -169,6 +169,7 @@
     <Compile Include="EngagementMap.cs" />
     <Compile Include="GroupFormationAdvance.cs" />
     <Compile Include="CombatAiMissionBehavior.cs" />
+    <Compile Include="DuelMovementTrace.cs" />
     <Compile Include="CombatAiLog.cs" />
     <Compile Include="CombatAiConsoleCommands.cs" />
     <Compile Include="MasterStrikesCompat.cs" />
@@ -178,6 +179,8 @@
     <Compile Include="SparRigPlanner.cs" />
     <Compile Include="ClearanceMath.cs" />
     <Compile Include="AgentClearance.cs" />
+    <Compile Include="AgentGroundMap.cs" />
+    <Compile Include="FootMovement.cs" />
     <Compile Include="CombatAiOverrideComponent.SparRig.cs" />
     <Compile Include="ArenaShieldPatch.cs" />
     <Compile Include="NativeTargetGuard.cs" />
@@ -194,6 +197,8 @@
     <Compile Include="ManagedChargeTargetPlanner.cs" />
     <Compile Include="ManagedSuggestCommit.cs" />
     <Compile Include="ManagedGroupTactics.cs" />
+    <Compile Include="ManagedGroupCoordination.cs" />
+    <Compile Include="ManagedBattleLine.cs" />
     <Compile Include="NativeTargetTrace.Join.cs" />
     <Compile Include="NativeTargetTrace.JoinCache.cs" />
     <Compile Include="NativeTargetTrace.JoinSwap.cs" />

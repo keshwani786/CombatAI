@@ -29,6 +29,7 @@ namespace CombatAI
         // One sampled player focus supplies BOTH hostile intent and allied coverage.
         private readonly ManagedGroupTactics.PlayerFocus _playerFocus = new ManagedGroupTactics.PlayerFocus();
         private readonly ManagedGroupTactics.Frontline _frontline = new ManagedGroupTactics.Frontline();
+        private readonly ManagedGroupCoordination _groupOrders = new ManagedGroupCoordination();
         private readonly Dictionary<Agent, Agent> _sampledIntents = new Dictionary<Agent, Agent>();
         private Mission _frameMission;
         private float _frameAt;
@@ -201,8 +202,51 @@ namespace CombatAI
                 && _active._frontline.Frames.TryGetValue(actor.Index, out frame);
         }
 
+        private static bool GroupLedCharge => CombatAiState.ManagedNativeMarch && CombatAiState.ManagedSuggestCommit
+            && !CombatAiState.FixedTargetManaged;
+
+        internal static bool TryGetGroupOrder(Agent actor, out ManagedGroupCoordination.Order order)
+        {
+            order = default;
+            return GroupLedCharge && TryGetGroupFrame(actor, out _)
+                && _active._groupOrders.TryGetOrder(actor.Index, out order);
+        }
+
+        internal static bool CanCrossGroupSpace(Agent actor, ManagedGroupTactics.Point position, ManagedGroupTactics.Point step)
+            => !TryGetGroupOrder(actor, out _) || _active._groupOrders.CanCross(actor.Index, position, step);
+
+        internal static ManagedGroupTactics.Point KeepClearOfGroupFights(Agent actor, ManagedGroupTactics.Point position,
+            ManagedGroupTactics.Point direction, float probe, Func<ManagedGroupTactics.Point, bool> terrainAllows,
+            IReadOnlyList<ManagedGroupTactics.Point> nearby = null)
+        {
+            if (!TryGetGroupOrder(actor, out _)) return direction;
+            if (nearby != null)
+                return _active._groupOrders.KeepClearOfFights(actor.Index, position, direction, probe, terrainAllows, nearby);
+            var bodies = new List<ManagedGroupTactics.Point>();
+            foreach (Agent other in actor.Mission.Agents)
+            {
+                if (other == actor || !other.IsHuman || !other.IsActive()) continue;
+                Vec2 at = other.Position.AsVec2;
+                if ((at - actor.Position.AsVec2).LengthSquared < 4f) bodies.Add(new ManagedGroupTactics.Point(at.x, at.y));
+            }
+            return _active._groupOrders.KeepClearOfFights(actor.Index, position, direction, probe, terrainAllows, bodies);
+        }
+
         internal static bool IsTargeting(Agent source, Agent victim)
             => TryGetGroupIntent(source, out Agent target) && ReferenceEquals(target, victim);
+
+        private static bool ImminentLocalAttack(Agent actor, Agent foe)
+        {
+            Vec2 offset = foe.Position.AsVec2 - actor.Position.AsVec2;
+            float distance = offset.Length;
+            if (distance <= 0.01f) return false;
+            Agent.ActionStage stage = foe.GetCurrentActionStage(1);
+            bool release = stage == Agent.ActionStage.AttackRelease;
+            bool ready = stage == Agent.ActionStage.AttackReady || stage == Agent.ActionStage.AttackQuickReady;
+            float aim = Vec2.DotProduct(foe.LookDirection.AsVec2.Normalized(), -offset / distance);
+            return ManagedGroupTactics.CanGuard(release, ready, IsTargeting(foe, actor) || foe.IsMainAgent && aim >= 0.75f,
+                1f, aim, distance, ReachOf(foe));
+        }
 
         internal static bool IsImmediateThreat(Agent actor, Agent enemy, float distance, float reach)
             => distance <= MathF.Max(MeleeStickMeters, reach * 2f)
@@ -343,6 +387,7 @@ namespace CombatAI
             _lastPassAt = -1f;
             _loneEnemies.Clear();
             _frontline.Clear();
+            _groupOrders.Clear();
             _sampledIntents.Clear();
             _playerFocus.Clear();
             _frameMission = null;
@@ -478,11 +523,13 @@ namespace CombatAI
         {
             bool arena = ArenaActive(mission);
             if (!arena && !FieldActive(mission)) return;
-            // IsAIControlled is false for AI troops in these missions; exclude
-            // the player explicitly instead.
-            if (victim == null || victim.IsMainAgent || !victim.IsHuman || victim.Team == null
+            if (victim == null || !victim.IsHuman || victim.Team == null
                 || attacker == null || attacker.Team == null || !IsTargetValid(victim, attacker, mission, arena)) return;
-            _recentHits[victim] = (attacker, mission.CurrentTime);
+            if (ManagedSuggestCommit.RecordTemporaryHit(attacker.Index, victim.Index))
+                CombatAiLog.Log($"[TEMP-STATS] #{attacker.Index} hit=#{victim.Index} attempts={ManagedSuggestCommit.TemporaryAttempts} successfulHits={ManagedSuggestCommit.TemporarySuccesses}");
+            // Revenge targeting is for AI victims only, unlike temp hit accounting.
+            if (!victim.IsMainAgent)
+                _recentHits[victim] = (attacker, mission.CurrentTime);
         }
 
         // Per-frame commit watcher, independent of the 0.30s planner cadence.
@@ -747,6 +794,7 @@ namespace CombatAI
             var fightersByTeam = new Dictionary<int, ManagedChargeTargetPlanner.Fighter[]>();
             var commitmentContext = new ManagedSuggestCommit.CombatContext
             {
+                StabilizeGroupOpening = GroupLedCharge,
                 IsLive = id => agentById.TryGetValue(id, out Agent live) && live != null,
                 HoldsBlock = id => agentById.TryGetValue(id, out Agent candidate)
                     && (candidate.GetCurrentActionStage(1) == Agent.ActionStage.Defend
@@ -755,6 +803,19 @@ namespace CombatAI
                     && agentById.TryGetValue(targetId, out Agent victim)
                     && mission.GetMissionBehavior<CombatAiMissionBehavior>()?.CanTakeTemporaryAttack(actor, victim) == true,
                 AtFrontContact = id => _frontline.Frames.TryGetValue(id, out var frame) && frame.Contact,
+                RepositioningUnderPressure = id => GroupLedCharge && agentById.TryGetValue(id, out Agent actor)
+                    && mission.GetMissionBehavior<CombatAiMissionBehavior>()?.RepositioningUnderPressure(actor) == true,
+                Imminent = (actorId, targetId) => GroupLedCharge && agentById.TryGetValue(actorId, out Agent actor)
+                    && agentById.TryGetValue(targetId, out Agent foe) && ImminentLocalAttack(actor, foe),
+                ReleaseRisk = (actorId, targetId) => GroupLedCharge && agentById.TryGetValue(actorId, out Agent actor)
+                    && agentById.TryGetValue(targetId, out Agent foe)
+                    ? mission.GetMissionBehavior<CombatAiMissionBehavior>()?.ReleaseExposure(actor, foe, ReachOf(actor)) ?? 0f : 0f,
+                LineFit = GroupLedCharge ? _groupOrders.LineFit : (Func<int, int, int>)null,
+                Exposed = (actorId, targetId) => agentById.TryGetValue(actorId, out Agent actor)
+                    && agentById.TryGetValue(targetId, out Agent foe)
+                    && targets.TryGetValue(foe, out Agent busyWith) && busyWith != null && busyWith != actor
+                    && Vec2.DotProduct(foe.LookDirection.AsVec2.Normalized(),
+                        (actor.Position.AsVec2 - foe.Position.AsVec2).Normalized()) < 0f,
                 Log = line => { if (McLog.Mode >= 1) McLog.Emit(line); }
             };
             foreach (KeyValuePair<int, List<ActorSnapshot>> teamPair in teams)
@@ -911,9 +972,14 @@ namespace CombatAI
             }
             PublishCollectedPlans(mission, arena, field, now, allPublications, desiredByActor, snapshots, approachSavings);
             if (CombatAiState.ManagedSuggestCommit)
+            {
+                int previousAttempts = ManagedSuggestCommit.TemporaryAttempts;
                 foreach (ActorSnapshot snapshot in ordered)
                     ManagedSuggestCommit.ConfirmPublished(snapshot.Id,
                         _owned.TryGetValue(snapshot.Agent, out Agent published) ? published.Index : -1, now);
+                if (previousAttempts != ManagedSuggestCommit.TemporaryAttempts)
+                    CombatAiLog.Log($"[TEMP-STATS] t={now:F2} attempts={ManagedSuggestCommit.TemporaryAttempts} successfulHits={ManagedSuggestCommit.TemporarySuccesses}");
+            }
             double passMs = (Stopwatch.GetTimestamp() - started) * 1000d / Stopwatch.Frequency;
             try
             {
@@ -1551,6 +1617,8 @@ namespace CombatAI
                         && !(helpingAlly && flatDistance <= HelpMeters)
                         && flatDistance > MathF.Max(radius, ReliefMeters)) continue;
                     if (!IsTargetValid(actor, enemy, mission, arena)) continue;
+                    if (GroupLedCharge && !_groupOrders.AllowsTarget(actor.Index, enemy.Index, flatDistance, reach, incumbent, recentHit))
+                        continue;
 
                     Vec2 unitTarget = flatDistance > 0.001f ? toEnemy / flatDistance : Vec2.Zero;
                     float front = heading.LengthSquared > 0.0001f
@@ -2004,7 +2072,7 @@ namespace CombatAI
                             if (!LiveWriteReady(member, mission, arena, field, joint)) { ready = false; break; }
                             continue;
                         }
-                        if (joint && IsAttackStage(member.Snapshot.Agent) && !TryCancelAttack(member.Snapshot.Agent))
+                        if (joint && IsAttackStage(member.Snapshot.Agent) && !TryCancelUnreleasedAttack(member.Snapshot.Agent))
                         {
                             Pub($"#{member.Snapshot.Id} skipped:attack-release-committed");
                             ready = false;
@@ -2091,16 +2159,15 @@ namespace CombatAI
 
         // Cancel a swing that has not released yet, so a coordinated switch can
         // happen while the fighter is attacking. A released blow is left alone.
-        private bool TryCancelAttack(Agent agent)
+        internal static bool TryCancelUnreleasedAttack(Agent agent)
         {
             try
             {
                 Agent.ActionStage stage = agent.GetCurrentActionStage(1);
                 if (stage == Agent.ActionStage.AttackRelease) return false;
                 if (stage != Agent.ActionStage.AttackReady && stage != Agent.ActionStage.AttackQuickReady) return true;
-                agent.SetActionChannel(1, ActionIndexCache.act_none, true, (AnimFlags)0, 0f, 1f,
+                return agent.SetActionChannel(1, ActionIndexCache.act_none, true, (AnimFlags)0, 0f, 1f,
                     -0.2f, 0.4f, 0f, false, -0.2f, 0, true);
-                return true;
             }
             catch (Exception) { return false; }
         }
@@ -2212,8 +2279,9 @@ namespace CombatAI
             foreach (List<AgentSample> group in pool.Values)
                 foreach (AgentSample sample in group)
                 {
+                    Vec2 facing = sample.Agent.LookDirection.AsVec2;
                     var body = new ManagedGroupTactics.Body(sample.Id, sample.Team.TeamIndex, sample.Position.x, sample.Position.y,
-                        managed.Contains(sample.Agent) || sample.Agent == player);
+                        facing.x, facing.y, inFrontline: managed.Contains(sample.Agent) || sample.Agent == player);
                     teams[sample.Team.TeamIndex] = sample.Team;
                     bodies.Add(body);
                     if (player == null || !IsTargetValid(player, sample.Agent, mission, arena)) continue;
@@ -2244,7 +2312,26 @@ namespace CombatAI
             _sampledIntents.Clear();
             foreach (KeyValuePair<Agent, Agent> pair in targets)
                 if (pair.Value != null) _sampledIntents[pair.Key] = pair.Value;
-            _frontline.Update(bodies, now, (a, b) => a != b && (teams[a].IsEnemyOf(teams[b]) || teams[b].IsEnemyOf(teams[a])));
+            bool Hostile(int a, int b) => a != b && (teams[a].IsEnemyOf(teams[b]) || teams[b].IsEnemyOf(teams[a]));
+            _frontline.Update(bodies, now, Hostile);
+            if (GroupLedCharge)
+            {
+                var brains = mission.GetMissionBehavior<CombatAiMissionBehavior>();
+                var units = new List<ManagedGroupCoordination.Unit>(bodies.Count);
+                foreach (List<AgentSample> group in pool.Values)
+                    foreach (AgentSample sample in group)
+                    {
+                        bool controlled = managed.Contains(sample.Agent);
+                        units.Add(new ManagedGroupCoordination.Unit(sample.Id, sample.Team.TeamIndex,
+                            new ManagedGroupTactics.Point(sample.Position.x, sample.Position.y),
+                            controlled ? ReachOf(sample.Agent) : 1.55f,
+                            targets.TryGetValue(sample.Agent, out Agent intent) && intent != null ? intent.Index : -1, controlled,
+                            controlled && ((_recentHits.TryGetValue(sample.Agent, out var struck) && now - struck.Time <= 0.6f)
+                                || brains?.IsBaited(sample.Agent) == true)));
+                    }
+                _groupOrders.Update(units, _frontline, now, Hostile);
+            }
+            else _groupOrders.Clear();
             _frameMission = mission;
             _frameAt = now;
             if (McLog.Mode >= 1 && _pass % 10 == 0)

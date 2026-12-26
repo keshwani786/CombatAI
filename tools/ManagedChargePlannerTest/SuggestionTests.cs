@@ -6,6 +6,7 @@ using C = CombatAI.ManagedChargeTargetPlanner.Candidate;
 using F = CombatAI.ManagedChargeTargetPlanner.Fighter;
 using Commit = CombatAI.ManagedSuggestCommit;
 using Tactics = CombatAI.ManagedGroupTactics;
+using Groups = CombatAI.ManagedGroupCoordination;
 
 internal static class SuggestionTests
 {
@@ -33,12 +34,280 @@ internal static class SuggestionTests
 
     internal static int Run()
     {
+        Test("line footwork spends a short step on an opening and never steps during release or guard", () =>
+        {
+            var east = new Tactics.Point(1f, 0f);
+            var target = new Tactics.Point(1.52f, 0f);
+            Groups.Order Order(int left, int right) => new Groups.Order(10, east, default, Groups.Phase.Contact, 0.75f,
+                new Tactics.Frame(1, 3, left, right, east, 0f, 0f, 1.25f, true, false, default),
+                default, false, false, default, false);
+            var centre = Order(2, 3);
+            var edge = Order(2, -1);
+            var step = new Groups.ExchangeFootwork();
+            Check(!step.TryGoal(centre, 0f, 10, default, target, 1.55f, true, false, false, false, out _, out _),
+                "a quiet line shuffled without a cue");
+            Check(step.TryGoal(centre, 0.2f, 10, default, target, 1.55f, true, true, false, true, out var press, out var pressMove)
+                && press.X > 0.2f && press.X <= 0.4f && Math.Abs(press.Y) < 0.01f && pressMove == Groups.ExchangeMove.Press,
+                "an opening failed to produce a bounded press straight down the lane");
+            Check(!step.TryGoal(centre, 0.25f, 10, default, target, 1.55f, false, true, false, false, out _, out _),
+                "an attack or block could not interrupt the step");
+            Check(!step.TryGoal(centre, 0.3f, 10, default, new Tactics.Point(1f, 0f), 1.55f, true, false, true, false,
+                out _, out _), "the fighter immediately reversed into a backpedal");
+            Check(step.TryGoal(centre, 1.2f, 10, default, new Tactics.Point(1f, 0f), 1.55f, true, false, true, false,
+                out var back, out var backMove) && back.X <= -0.2f && back.X >= -0.33f && backMove == Groups.ExchangeMove.GiveGround,
+                "a close ready threat did not produce a controlled give-ground step");
+            var flanker = new Groups.ExchangeFootwork();
+            Check(flanker.TryGoal(edge, 0f, 10, default, target, 1.55f, true, true, false, true,
+                out var outside, out var outsideMove) && outside.Y > 0.25f && (outside - target).Length <= 1.55f
+                && outsideMove == Groups.ExchangeMove.Outside, "an end fighter missed a safe outside angle");
+        });
+        Test("live 8v8 repair joins the effective line only while keeping the opponent in view", () =>
+        {
+            float[] x = { 32.1f, 32.2f, 31.2f, 31.1f, 31.5f, 31.2f, 31.2f, 31.0f,
+                33.0f, 33.4f, 32.8f, 32.4f, 32.9f, 32.5f, 32.8f, 31.0f };
+            float[] y = { 14.8f, 15.8f, 18.1f, 18.9f, 20.4f, 22.3f, 23.1f, 24.4f,
+                14.0f, 16.6f, 18.1f, 18.9f, 20.6f, 22.3f, 23.1f, 25.1f };
+            float[] angle = { -42, 36, 29, 1, 9, 0, -29, 91, 138, -127, 156, -179, -171, -180, -155, -89 };
+            var bodies = x.Select((px, i) => new Tactics.Body(i + 1, i < 8 ? 1 : 2, px, y[i],
+                (float)Math.Cos(angle[i] * Math.PI / 180), (float)Math.Sin(angle[i] * Math.PI / 180))).ToArray();
+            var front = new Tactics.Frontline();
+            var plan = new Groups();
+            front.Update(bodies, 0f);
+            plan.Update(bodies.Select(b => new Groups.Unit(b.Id, b.Team, b.Position, 1.55f,
+                b.Id <= 8 ? b.Id + 8 : b.Id - 8)).ToList(), front, 0f);
+            foreach (int id in new[] { 2, 9, 8 })
+            {
+                var fighter = bodies[id - 1];
+                var opponent = bodies[id <= 8 ? id + 7 : id - 9];
+                Check(plan.TryGetOrder(id, out var order) && order.HasRepair, $"#{id} no longer reproduces a repair candidate");
+                var footwork = new Groups.ExchangeFootwork();
+                bool moving = footwork.TryGoal(order, 0f, opponent.Id, fighter.Position, opponent.Position,
+                    1.55f, true, false, false, false, out var goal, out var move, fighter.Facing);
+                if (id == 8)
+                    Check(!moving, "#8 tried to join a line facing away from his fight");
+                else
+                {
+                    Check(moving && move == Groups.ExchangeMove.Repair && goal.Y > fighter.Position.Y + 0.15f,
+                        $"#{id} didn't take a safe step toward the line");
+                    Check((opponent.Position - goal).Length <= 1.55f, $"#{id} gave up weapon reach");
+                    Check(!footwork.TryGoal(order, 0.05f, opponent.Id, fighter.Position, opponent.Position,
+                        1.55f, true, false, true, false, out _, out _, fighter.Facing),
+                        $"#{id} kept repairing through a ready threat");
+                }
+            }
+        });
+        Test("live 8v8 replay: an overextended fighter backs into the gap rather than changing lanes", () =>
+        {
+            var front = new Tactics.Frontline();
+            var plan = new Groups();
+            float[] x = { 31.2f, 32.2f, 33.1f, 31.2f, 31.2f, 31.2f, 31.2f, 31.2f,
+                32.8f, 33.8f, 33.7f, 32.7f, 32.8f, 32.8f, 32.8f, 32.8f };
+            float[] y = { 15.6f, 17.2f, 18.1f, 19.4f, 20.6f, 21.9f, 23.1f, 24.4f,
+                15.6f, 17.2f, 19.2f, 19.5f, 20.6f, 21.9f, 23.1f, 24.4f };
+            float[] angle = { 0, -30, 91, 33, -29, 29, -29, -29, 151, 150, -147, -147, -151, 151, -151, -151 };
+            var bodies = x.Select((px, i) => new Tactics.Body(i + 1, i < 8 ? 1 : 2, px, y[i],
+                (float)Math.Cos(angle[i] * Math.PI / 180), (float)Math.Sin(angle[i] * Math.PI / 180))).ToArray();
+            front.Update(bodies, 0f);
+            var units = bodies.Select(b => new Groups.Unit(b.Id, b.Team, b.Position, 1.55f, b.Id <= 8 ? b.Id + 8 : b.Id - 8)).ToList();
+            var self = bodies[2].Position;
+            var enemy = bodies[10].Position;
+            plan.Update(units, front, 0f);
+            Check(!front.EffectiveOf.ContainsKey(3) && plan.TryGetOrder(3, out var order) && order.ReliefTarget == 11,
+                "the live outlier was not offered a pullback");
+            plan.TryGetOrder(3, out var relief);
+            var footwork = new Groups.LineRelief();
+            Check(footwork.TryGoal(relief, 0f, 11, self, enemy, 1.55f, out var goal) && goal.X < self.X - 0.7f,
+                "the fighter did not give ground");
+            var mid = (self + goal) * 0.5f;
+            Check((enemy - mid).Length > 1.55f && footwork.TryGoal(default, 0.3f, 11, mid, enemy, 1.55f, out var next)
+                && (next - goal).Length < 0.01f, "crossing weapon reach immediately reversed the pullback");
+            Check(!footwork.TryGoal(default, 1.3f, 11, goal, new Tactics.Point(38f, 19.2f), 1.55f, out _),
+                "the retreat prevented closing on an enemy who did not follow");
+            units.Add(new Groups.Unit(20, 2, new Tactics.Point(31.7f, 18.2f), 1.55f, 3));
+            plan.Update(units, front, 0.4f);
+            Check(plan.TryGetOrder(3, out var blocked) && blocked.ReliefTarget < 0, "the outlier backed into another enemy");
+        });
+        Test("movement gives an active exchange space, but an involved fighter or an exit is not barred", () =>
+        {
+            var front = new Tactics.Frontline();
+            var plan = new Groups();
+            var a = new Tactics.Point(0, 0);
+            var b = new Tactics.Point(1.5f, 0);
+            var start = new Tactics.Point(0.75f, -0.8f);
+            var ahead = new Tactics.Point(0, 1);
+            plan.Update(new[] { new Groups.Unit(1, 1, a, 1.55f, 10), new Groups.Unit(10, 2, b, 1.55f, 1),
+                new Groups.Unit(2, 1, start, 1.55f) }, front, 0f);
+            var detour = plan.KeepClearOfFights(2, start, ahead, 1.15f, _ => true);
+            Check(Math.Abs(detour.X) > 0.6f && detour.Y > 0f, "movement threaded the active exchange");
+            Check(plan.KeepClearOfFights(2, start, ahead, 1.15f, _ => false).Length == 0f, "a blocked detour overrode terrain");
+            Check((plan.KeepClearOfFights(1, start, ahead, 1.15f, _ => true) - ahead).Length < 0.01f,
+                "the fight corridor blocked one of its participants");
+            Check((plan.KeepClearOfFights(2, new Tactics.Point(0.75f, 0), ahead, 1.15f, _ => true) - ahead).Length < 0.01f,
+                "a fighter already in the exchange was not allowed to step out");
+        });
+        Test("free look stays with the same secondary threat through small range changes", () =>
+        {
+            var front = new Tactics.Frontline();
+            var plan = new Groups();
+            var units = new[] { new Groups.Unit(1, 1, default, 1.55f, 10),
+                new Groups.Unit(10, 2, new Tactics.Point(1.4f, 0), 1.55f, 1),
+                new Groups.Unit(11, 2, new Tactics.Point(0, 2f), 1.55f, 1),
+                new Groups.Unit(12, 2, new Tactics.Point(0, -2.2f), 1.55f, 1) };
+            plan.Update(units, front, 0f);
+            Check(plan.TryGetOrder(1, out var first) && first.Secondary.Y > 0, "the first scan missed the closer threat");
+            units[3] = new Groups.Unit(12, 2, new Tactics.Point(0, -1.8f), 1.55f, 1);
+            plan.Update(units, front, 0.3f);
+            Check(plan.TryGetOrder(1, out var stable) && stable.Secondary.Y > 0, "a small range change stole the fighter's attention");
+            units[3] = new Groups.Unit(12, 2, new Tactics.Point(0, -1.1f), 1.55f, 1);
+            plan.Update(units, front, 0.6f);
+            Check(plan.TryGetOrder(1, out var closer) && closer.Secondary.Y < 0, "a clearly nearer threat could not take priority");
+        });
+        Test("groups assemble and approach reciprocally before opening individual targeting", () =>
+        {
+            var front = new Tactics.Frontline();
+            var plan = new Groups();
+            var bodies = new[] {
+                new Tactics.Body(1, 1, 0, -1, 1f, 0f), new Tactics.Body(2, 1, -1.5f, 0, 1f, 0f),
+                new Tactics.Body(3, 1, 0, 1, 1f, 0f), new Tactics.Body(10, 2, 19, -1, -1f, 0f),
+                new Tactics.Body(11, 2, 19, 0, -1f, 0f), new Tactics.Body(12, 2, 19, 1, -1f, 0f)
+            };
+            void Update(float now)
+            {
+                front.Update(bodies, now);
+                plan.Update(Array.ConvertAll(bodies, b => new Groups.Unit(b.Id, b.Team, b.Position, 1.55f)), front, now);
+            }
+            Update(0f);
+            Check(plan.TryGetOrder(2, out var trailing) && trailing.Stage == Groups.Phase.Assemble && trailing.Goal.X > -1.25f
+                && plan.TryGetOrder(1, out var leader) && leader.Goal.X <= 0.05f, "the trailer did not close up before the march");
+            Check(!plan.AllowsTarget(2, 11, 20.5f, 1.55f, false, false), "a fighter committed from spawn");
+            Update(2.1f);
+            Check(plan.TryGetOrder(2, out var advance) && advance.Stage == Groups.Phase.Advance && advance.Opponent == 10
+                && plan.TryGetOrder(11, out var reply) && reply.Opponent == 1 && reply.Forward.X < -0.9f,
+                "imperfect lines should still approach the opposing group");
+            bodies[3] = new Tactics.Body(10, 2, 4f, -1, -1f, 0f);
+            bodies[4] = new Tactics.Body(11, 2, 4f, 0, -1f, 0f);
+            bodies[5] = new Tactics.Body(12, 2, 4f, 1, -1f, 0f);
+            Update(3f);
+            Check(plan.TryGetOrder(1, out var contact) && contact.Stage == Groups.Phase.Contact
+                && plan.AllowsTarget(1, 10, 4f, 1.55f, false, false), "the front fighter could not pick a near matchup");
+            Check(!plan.AllowsTarget(2, 11, 5.5f, 1.55f, false, false), "a lagging fighter picked a target prematurely");
+            var goal = contact.FightGoal(bodies[0].Position, bodies[3].Position, 1.55f, false);
+            Check((goal - bodies[3].Position).Length < 1.55f, "formation kept a committed fighter outside weapon reach");
+        });
+        Test("a detached fighter rejoins its former group unless a threat is already close", () =>
+        {
+            var front = new Tactics.Frontline();
+            var plan = new Groups();
+            var bodies = new[] {
+                new Tactics.Body(1, 1, 0, -1, 1f, 0f), new Tactics.Body(2, 1, 0, 0, 1f, 0f),
+                new Tactics.Body(3, 1, 0, 1, 1f, 0f), new Tactics.Body(4, 1, 0, 2, 1f, 0f),
+                new Tactics.Body(5, 1, -12, -1, 1f, 0f), new Tactics.Body(6, 1, -12, 0, 1f, 0f),
+                new Tactics.Body(7, 1, -12, 1, 1f, 0f), new Tactics.Body(10, 2, 20, 0, -1f, 0f)
+            };
+            void Update(float now)
+            {
+                front.Update(bodies, now);
+                plan.Update(Array.ConvertAll(bodies, b => new Groups.Unit(b.Id, b.Team, b.Position, 1.55f)), front, now);
+            }
+            Update(0f);
+            bodies[1] = new Tactics.Body(2, 1, -7, 0, 1f, 0f);
+            Update(2f);
+            Check(front.Frames[2].Core != front.Frames[1].Core
+                && plan.TryGetOrder(2, out var rejoin) && rejoin.Stage == Groups.Phase.Rejoin && rejoin.Goal.X > -1f,
+                "the detached fighter did not prefer its former group over the closer unfamiliar one");
+            bodies[7] = new Tactics.Body(10, 2, -5, 0, -1f, 0f);
+            Update(3f);
+            Check(plan.TryGetOrder(2, out var threatened) && threatened.Stage == Groups.Phase.Contact
+                && plan.AllowsTarget(2, 10, 2f, 1.55f, false, false), "rejoining prevented answering a nearby enemy");
+        });
+        Test("fragment repair is a short step that preserves the matchup and yields under pressure", () =>
+        {
+            var front = new Tactics.Frontline();
+            var plan = new Groups();
+            var bodies = new[] {
+                new Tactics.Body(1, 1, 0, 0, 1f, 0f), new Tactics.Body(2, 1, 0, 1.25f, 1f, 0f),
+                new Tactics.Body(3, 1, 0, 2.5f, 1f, 0f), new Tactics.Body(4, 1, 0, 5.2f, 1f, 0f),
+                new Tactics.Body(5, 1, 0, 6.45f, 1f, 0f), new Tactics.Body(10, 2, 1.25f, 5.2f, -1f, 0f)
+            };
+            front.Update(bodies, 0f);
+            var units = bodies.Select(b => new Groups.Unit(b.Id, b.Team, b.Position, 1.55f,
+                target: b.Id == 4 ? 10 : b.Id == 10 ? 4 : -1)).ToList();
+            plan.Update(units, front, 0f);
+            Check(plan.TryGetOrder(4, out var order) && order.HasRepair && order.LocalFrame.HasAllies, "the smaller fragment had no route back");
+            Tactics.Point self = bodies[3].Position, enemy = bodies[5].Position;
+            Tactics.Point step = self + order.RepairStep(self, enemy, 1.55f, bodies[3].Facing);
+            Check(step.Y < self.Y - 0.3f && (enemy - step).Length <= 1.55f, "the repair did not preserve attack reach");
+            units.Add(new Groups.Unit(11, 2, new Tactics.Point(0f, 4f), 1.55f, 4));
+            plan.Update(units, front, 0.3f);
+            Check(plan.TryGetOrder(4, out var pressed) && pressed.UnderPressure
+                && pressed.RepairStep(self, enemy, 1.55f, bodies[3].Facing).Length == 0f,
+                "repair pushed a fighter into a second threat");
+        });
         Test("distant mutual intent permits a sustained better approach", () =>
         {
             F f = Fighter(1, 10, Option(10, 17f, 0.01f, true), Option(11, 5f, 1f));
             f.CurrentIncoming = true;
             Check(Plan(0f, f)[0] == 10, "ordinary changes must settle");
             Check(Plan(1f, f)[0] == 11, "17m mutual intent became a permanent combat lock");
+        });
+        Test("optional footwork keeps its step, then settles without delaying a chase", () =>
+        {
+            Groups.Order Align(float y, bool pressured = false, Tactics.Point secondary = default)
+                => new Groups.Order(10, new Tactics.Point(1, 0), default, Groups.Phase.Contact, 0.75f,
+                    new Tactics.Frame(1, 3, 2, 3, new Tactics.Point(1, 0), 0f, y, 1.25f, true, false, default),
+                    default, false, pressured, secondary, pressured);
+            var footwork = new Groups.Footwork();
+            var enemy = new Tactics.Point(1.2f, 0);
+            var smallStep = footwork.Goal(Align(1f), 1f, 10, default, enemy, 1.55f, false);
+            var halfway = new Tactics.Point(0, 0.2f);
+            var changed = footwork.Goal(Align(-1f), 1.1f, 10, halfway, enemy, 1.55f, false);
+            Check(smallStep.Y > 0.3f && (smallStep - changed).Length < 0.01f, "a new formation sample reversed an unfinished step");
+            var nearlyThere = new Tactics.Point(0, 0.4f);
+            Check((footwork.Goal(Align(-1f), 1.2f, 10, nearlyThere, enemy, 1.55f, false) - nearlyThere).Length < 0.01f,
+                "the fighter immediately stepped back after reaching its lane");
+            var retreating = new Tactics.Point(2.5f, 0);
+            var chase = footwork.Goal(Align(-1f), 1.25f, 10, nearlyThere, retreating, 1.55f, false);
+            Check((chase - retreating).Length < 1.55f, "the cooldown delayed closing on a retreating opponent");
+            footwork.Goal(Align(1f), 2f, 10, default, enemy, 1.55f, false);
+            var pressured = Align(1f, true, new Tactics.Point(0.6f, 1f));
+            var evasion = footwork.Goal(pressured, 2.1f, 10, halfway, enemy, 1.55f, false);
+            Check(evasion.Y < halfway.Y - 0.2f && (evasion - enemy).Length <= 1.55f,
+                "an old alignment step took precedence over a new threat");
+        });
+        Test("new group matchup settles briefly but an enemy in strike range can interrupt", () =>
+        {
+            var context = new Commit.CombatContext { StabilizeGroupOpening = true, AtFrontContact = _ => true };
+            F fighter = Fighter(1, 10, Option(10, 2.8f), Option(11, 2.2f, 3f, incoming: true));
+            fighter.Reach = 1.55f;
+            fighter.HoldTarget = 10;
+            fighter.HoldAge = 0.3f;
+            Check(Commit.Commit(new[] { fighter }, NoExternal, NoPressure, NoLone, 1f, context, null)[0] == 10
+                && fighter.Why == "keep:group-opening", "nearby intent stole the first matchup prematurely");
+            fighter.Options = new[] { Option(10, 2.8f), Option(11, 1.25f, 3f, incoming: true) };
+            Check(Commit.Commit(new[] { fighter }, NoExternal, NoPressure, NoLone, 1.3f, context, null)[0] == 11,
+                "the opening hold suppressed a real threat");
+        });
+        Test("credible local attack breaks an out-of-reach opening without stealing a viable matchup", () =>
+        {
+            var context = new Commit.CombatContext
+            {
+                StabilizeGroupOpening = true,
+                AtFrontContact = _ => true,
+                Imminent = (_, enemy) => enemy == 11
+            };
+            F fighter = Fighter(1, 10, Option(10, 1.6f), Option(11, 1.1f, incoming: true));
+            fighter.Reach = 1.55f;
+            fighter.HoldTarget = 10;
+            fighter.HoldAge = 0.3f;
+            Check(Commit.Commit(new[] { fighter }, NoExternal, NoPressure, NoLone, 1f, context, null)[0] == 11,
+                "the temporary opening hold kept a target the fighter could not reach");
+            fighter.Options[0] = Option(10, 1.4f);
+            Check(Commit.Commit(new[] { fighter }, NoExternal, NoPressure, NoLone, 1.3f, context, null)[0] == 10,
+                "a side threat stole a strike-reachable matchup");
+            fighter.Options[0] = Option(10, 1.6f);
+            fighter.Held = true;
+            Check(Commit.Commit(new[] { fighter }, NoExternal, NoPressure, NoLone, 1.6f, context, null)[0] == 10,
+                "a side threat took over during an in-flight swing");
         });
         Test("old 15m threshold cannot cause 2v2 flip flop", () =>
         {
@@ -164,6 +433,131 @@ internal static class SuggestionTests
             Check(Commit.Commit(new[] { ally }, NoExternal, NoPressure, NoLone, 0.6f, context, null)[0] == 10,
                 "frontage restricted an actor from answering a present threat");
         });
+        Test("live-scene perception: one group per team, effective fragments, super-effective border", () =>
+        {
+            // the exact configuration the user staged and judged in the sim,
+            // under the final model: groups are proximity-only (one per team);
+            // the line hole creates two EFFECTIVE groups inside each group;
+            // #5/#13 are scattered (in the group, out of formation); #12 is
+            // moderately displaced (~1.5m) and stays in formation. Each side's
+            // bigger fragment (4 vs 3) is SUPER effective, so a straight line
+            // of contact exists between the two super effective groups only.
+            var front = new Tactics.Frontline();
+            var bodies = new[] {
+                new Tactics.Body(1, 1, 31.0f, 16.3f), new Tactics.Body(2, 1, 30.6f, 17.3f),
+                new Tactics.Body(3, 1, 30.7f, 18.3f), new Tactics.Body(4, 1, 29.3f, 18.7f),
+                new Tactics.Body(5, 1, 28.6f, 22.1f), new Tactics.Body(6, 1, 30.3f, 21.6f),
+                new Tactics.Body(7, 1, 30.6f, 22.8f), new Tactics.Body(8, 1, 30.1f, 23.9f),
+                new Tactics.Body(9, 2, 32.1f, 16.0f), new Tactics.Body(10, 2, 31.7f, 17.1f),
+                new Tactics.Body(11, 2, 32.0f, 18.2f), new Tactics.Body(12, 2, 30.5f, 18.9f),
+                new Tactics.Body(13, 2, 29.7f, 21.1f), new Tactics.Body(14, 2, 31.7f, 21.8f),
+                new Tactics.Body(15, 2, 32.1f, 22.9f), new Tactics.Body(16, 2, 31.6f, 24.0f)
+            };
+            front.Update(bodies, 0f);
+            // groups are proximity-only: each team is ONE group, holes do not split it
+            Check(front.Frames[1].Core == front.Frames[8].Core, "team1 proximity group fragmented");
+            Check(front.Frames[9].Core == front.Frames[16].Core, "team2 proximity group fragmented");
+            Check(front.Frames[5].Core == front.Frames[1].Core, "scattered member lost group membership");
+            Check(!front.Frames[5].InFormation && !front.Frames[13].InFormation, "scattered pair counted as formation");
+            Check(front.Frames[12].InFormation, "moderately displaced member wrongly excluded from formation");
+            // effective groups: contiguous in-formation runs inside the group
+            Check(front.EffectiveOf[1] == front.EffectiveOf[4] && front.EffectiveOf[6] == front.EffectiveOf[8]
+                && front.EffectiveOf[1] != front.EffectiveOf[6], "team1 line hole did not create two effective groups");
+            Check(front.EffectiveSize[front.EffectiveOf[1]] == 4 && front.EffectiveSize[front.EffectiveOf[6]] == 3,
+                "effective fragment sizes wrong");
+            // 4 > 3 -> the upper fragment is super effective on both sides;
+            // neither group is complete (scattered members exist)
+            Check(front.SuperGroups.Contains(front.Frames[1].Core), "team1 super effective group missing");
+            Check(front.SuperGroups.Contains(front.Frames[9].Core), "team2 super effective group missing");
+            Check(front.SuperEffectiveKey[front.Frames[1].Core] == front.EffectiveOf[1], "wrong super fragment");
+            Check(!front.CompleteGroups.Contains(front.Frames[1].Core), "scattered group called complete");
+
+            // tag like the sim does, then judge the line of contact
+            var tagged = new System.Collections.Generic.List<Tactics.Body>();
+            foreach (Tactics.Body b in bodies)
+            {
+                var fr = front.Frames[b.Id];
+                bool super = front.SuperEffectiveKey.TryGetValue(fr.Core, out int sk)
+                    && front.EffectiveOf.TryGetValue(b.Id, out int eff) && eff == sk;
+                tagged.Add(new Tactics.Body(b.Id, b.Team, b.Position.X, b.Position.Y, 0f, 0f, fr.Core, fr.InFormation, super));
+            }
+            var victim = new Dictionary<int, int> {
+                {1,9},{2,10},{3,11},{4,12},{5,13},{6,14},{7,15},{8,16},
+                {9,1},{10,2},{11,3},{12,4},{13,5},{14,6},{15,7},{16,8} };
+            var clashes = Tactics.Clashes(tagged, (a, b) => a != b, 3f,
+                (a, b) => victim.TryGetValue(a, out int v) && v == b);
+            // one straight border between the two super effective groups; the
+            // lower fragments fight a LOCAL group fight with no line of contact
+            Check(clashes.Count == 1, "expected exactly one super-effective confrontation, got " + clashes.Count);
+            Check(clashes[0].Midpoints.Count == 4, "border not limited to the super effective pairs");
+            foreach (var mid in clashes[0].Midpoints)
+                Check(mid.X > 29.6f && mid.Y < 20f, "border dragged off the super effective line");
+            var seg = Tactics.StraightBorder(clashes[0].Midpoints);
+            Check(seg.Points != null && seg.Points.Length == 2, "line of contact is not a straight segment");
+        });
+
+        Test("live-scene formations follow nearby teammates after the sides cross", () =>
+        {
+            Tactics.Body Body(int id, int team, float x, float y, float degrees)
+            {
+                double angle = degrees * Math.PI / 180;
+                return new Tactics.Body(id, team, x, y, (float)Math.Cos(angle), (float)Math.Sin(angle));
+            }
+
+            var front = new Tactics.Frontline();
+            // The two upper fragments crossed their opponents; the lower fragments did not.
+            var staged = new[] {
+                Body(1, 1, 32.9f, 16.0f, -170), Body(2, 1, 32.5f, 18.2f, -156),
+                Body(3, 1, 32.0f, 19.2f, -164), Body(4, 1, 32.6f, 17.1f, -166),
+                Body(5, 1, 29.4f, 22.4f, -69), Body(6, 1, 30.6f, 21.4f, 23),
+                Body(7, 1, 30.6f, 22.8f, 1), Body(8, 1, 30.1f, 23.9f, 4),
+                Body(9, 2, 31.4f, 15.7f, 10), Body(10, 2, 31.1f, 17.6f, 24),
+                Body(11, 2, 30.5f, 18.8f, 16), Body(12, 2, 31.3f, 16.8f, 14),
+                Body(13, 2, 29.9f, 21.1f, 111), Body(14, 2, 31.6f, 21.8f, -157),
+                Body(15, 2, 31.7f, 22.9f, -179), Body(16, 2, 31.6f, 24.0f, -176)
+            };
+            var approach = Array.ConvertAll(staged, b =>
+                Body(b.Id, b.Team, b.Team == 1 ? 20f : 40f, b.Position.Y, b.Team == 1 ? 0f : 180f));
+            front.Update(approach, 0f);
+            front.Update(staged, 1f);
+
+            Check(front.Frames[1].Forward.X > 0.9f && front.Frames[9].Forward.X < -0.9f,
+                "formation detection changed the remembered movement axes");
+            Check(front.Frames[1].Core == front.Frames[8].Core && front.Frames[9].Core == front.Frames[16].Core,
+                "opposite facing split a proximity group");
+            Check(front.EffectiveSize.Count == 4, "expected four formations in two physical groups");
+            foreach (var (key, members) in new[] { (1, new[] { 1, 2, 3, 4 }), (6, new[] { 6, 7, 8 }),
+                (9, new[] { 9, 10, 11, 12 }), (14, new[] { 14, 15, 16 }) })
+                foreach (int id in members)
+                    Check(front.EffectiveOf.TryGetValue(id, out int effective) && effective == key,
+                        $"fighter #{id} lost its local formation");
+            Check(front.EffectiveForward[1].X < -0.9f && front.EffectiveForward[6].X > 0.9f
+                && front.EffectiveForward[9].X > 0.9f && front.EffectiveForward[14].X < -0.9f,
+                "formation axes did not follow local headings");
+            Check(!front.Frames[5].InFormation && !front.Frames[13].InFormation,
+                "sideways duel was counted as formation");
+            Check(front.SuperEffectiveKey[1] == 1 && front.SuperEffectiveKey[9] == 9,
+                "the 4-member formations should be super effective");
+
+            var tagged = Array.ConvertAll(staged, b =>
+            {
+                var frame = front.Frames[b.Id];
+                bool super = front.EffectiveOf.TryGetValue(b.Id, out int effective)
+                    && front.SuperEffectiveKey[frame.Core] == effective;
+                return new Tactics.Body(b.Id, b.Team, b.Position.X, b.Position.Y,
+                    b.Facing.X, b.Facing.Y, frame.Core, frame.InFormation, super);
+            });
+            var clashes = Tactics.Clashes(tagged, (a, b) => a != b, fighting: (a, b) => Math.Abs(a - b) == 8);
+            Check(clashes.Count == 1 && clashes[0].Midpoints.Count == 4,
+                "expected one contact line between the two reversed formations");
+
+            staged[0] = Body(1, 1, 32.9f, 16.0f, 90);
+            front.Update(staged, 2f);
+            Check(front.EffectiveSize[2] == 3 && front.EffectiveSize[6] == 3 && !front.Frames[1].InFormation
+                && !front.SuperEffectiveKey.ContainsKey(1),
+                "turning one member out should keep both smaller lines but clear the super effective key");
+        });
+
         Test("frontline retains orientation after contact and limits lane drift", () =>
         {
             var front = new Tactics.Frontline();
@@ -254,13 +648,28 @@ internal static class SuggestionTests
             var front = new Tactics.Point(1, 0);
             var pressure = new Tactics.Point(-1, 0);
             var guard = new Tactics.Point(-0.8f, 0.6f);
-            var scan = Tactics.CombatFacing(target, front, pressure, default, attacking: false, closingIn: true);
-            Check(scan.X < -0.25f && Tactics.Point.Dot(scan, target) > 0.8f, "free look lost either threat or matchup");
-            Check(Tactics.CombatFacing(target, front, pressure, guard, true, true).Y == 1f, "guard pulled attack off target");
-            Check(Tactics.CombatFacing(target, front, pressure, guard, false, true).X == guard.X, "defender ignored the guard");
-            Check(Tactics.CombatFacing(target, front, default, default, false, false).X == 1f, "advance turned off the front");
-            Check(Tactics.CombatFacing(default, front, pressure, guard, true, true).Length == 0f,
+            var scan = Tactics.CombatFacing(target, target, front, pressure, default, attacking: false, closingIn: true);
+            Check(scan.X < -0.25f && Tactics.Point.Dot(scan, target) > 0.85f, "free look lost either threat or matchup");
+            Check((Tactics.CombatFacing(scan, target, front, pressure, guard, false, true) - scan).Length < 0.01f,
+                "guard recentered an already covered threat");
+            Check(Tactics.CombatFacing(scan, target, front, pressure, guard, true, true).Y == 1f, "guard pulled attack off target");
+            Check(Tactics.CombatFacing(target, target, front, default, default, false, false).X == 1f, "advance turned off the front");
+            Check(Tactics.CombatFacing(target, default, front, pressure, guard, true, true).Length == 0f,
                 "missing commitment turned an in-flight swing toward a different enemy");
+        });
+        Test("a live rear approach earns free look and a lateral step, not a blind release", () =>
+        {
+            var target = new Tactics.Point(1.3f, 0);
+            var rear = new Tactics.Point(-2f, 0);
+            var scan = Tactics.CombatFacing(target, target, target, rear, default, attacking: false, closingIn: true);
+            Check(Tactics.Point.Dot(scan, target.Unit) > 0.99f, "rear approach forced a blind turn away from the known opponent");
+            Check(!Tactics.GroupViewSafe(scan, target, rear), "allowed an attack that would expose the rear");
+            var urgent = Tactics.CombatFacing(target, target, target, rear, default, false, true, urgent: true);
+            Check(Tactics.Point.Dot(urgent, rear.Unit) > 0.55f, "did not cover an imminent rear strike");
+            Check(float.IsNegativeInfinity(Tactics.GroupAttentionScore(2, 3, -1, false, 0, 1, false)),
+                "idle bystander stole attention");
+            Check(Tactics.GroupAttentionScore(2, 3, -1, false, 0.6f, 1, false) > 0,
+                "approaching enemy was ignored until it committed");
         });
         Test("unassigned fighters commit locally at contact without both taking the same opponent", () =>
         {
@@ -278,6 +687,15 @@ internal static class SuggestionTests
             Check(Pick(0f) == 10, "secondary intent replaced a viable close commitment");
             f.Options[1] = new C(11, 9f, 2f, 0.9f, incoming: true, recentHit: true);
             Check(Pick(0.31f) == 11, "fighter ignored the enemy that had actually hit it");
+        });
+        Test("a protective exit preserves a reachable matchup without locking out an actual strike", () =>
+        {
+            var context = new Commit.CombatContext { AtFrontContact = _ => true, RepositioningUnderPressure = _ => true };
+            F f = Fighter(1, 10, new C(10, 0.05f, 1.3f, 0.20f, incoming: false), Option(11, 1.2f, 9f, incoming: true));
+            int Pick(float t) => Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, t, context, null)[0];
+            Check(Pick(0f) == 10, "looking aside during a safe exit dropped an enemy still in reach");
+            f.Options[1] = new C(11, 9f, 1.2f, 0.9f, incoming: true, recentHit: true);
+            Check(Pick(0.31f) == 11, "an actual hit did not override protection of the old matchup");
         });
         Test("split friendly groups and a separated agent use local rejoin hysteresis", () =>
         {
@@ -301,15 +719,18 @@ internal static class SuggestionTests
         {
             var front = new Tactics.Frontline();
             var bodies = new[] {
-                new Tactics.Body(1, 1, 0, 0), new Tactics.Body(2, 1, 0, 6), new Tactics.Body(3, 1, 0, 12),
-                new Tactics.Body(4, 1, 0, 18), new Tactics.Body(5, 1, 6, 0), new Tactics.Body(6, 1, 14, 5.2f),
-                new Tactics.Body(7, 2, 1.2f, 20)
+                new Tactics.Body(1, 1, 0, 0), new Tactics.Body(2, 1, 1.5f, 2), new Tactics.Body(3, 1, 3, 4),
+                new Tactics.Body(4, 1, 4.5f, 6), new Tactics.Body(5, 1, -0.5f, 1), new Tactics.Body(6, 1, 16, 8f),
+                new Tactics.Body(7, 2, 2, 12)
             };
             front.Update(bodies, 0f);
             var line = front.Frames[6];
             Check(line.Rejoining, "fixture did not enter rejoin");
             var oldGoal = line.Forward * (line.Depth - 0.8f) + line.Lateral * line.Side;
-            Check(bodies.Take(5).Min(b => (oldGoal - b.Position).Length) > 3.5f,
+            float nearestOld = bodies.Take(5).Min(b => (oldGoal - b.Position).Length);
+            if (nearestOld <= 3.5f)
+                throw new Exception($"probe: oldGoal=({oldGoal.X:F1},{oldGoal.Y:F1}) nearest={nearestOld:F2} depth={line.Depth:F1} side={line.Side:F1} fwd=({line.Forward.X:F2},{line.Forward.Y:F2}) group={line.Group} members={line.Members}");
+            Check(nearestOld > 3.5f,
                 "fixture would have cleared rejoin at the old goal");
             var goal = line.RecoveryGoal;
             var stop = goal + (bodies[5].Position - goal).Unit * (Tactics.RecoveryStop - 0.01f);
@@ -405,12 +826,76 @@ internal static class SuggestionTests
             int[] result = Plan(1f, first, second);
             Check(result.Count(x => x == 10) == 1 && result.Count(x => x == 11) == 1, "peel lost coverage");
         });
-        Test("occupied frontage produces explicit HOLD", () =>
+        Test("far straggler joins the group fight instead of a distant isolated enemy", () =>
         {
+            // user rule (BattleBoard staging): two far-apart stragglers must not
+            // commit to each other across the map while a closer melee exists.
+            // The straggler should join the group fight even as a pile-on.
+            F stray = Fighter(9, -1, Option(1, 23f, 1.2f), Option(2, 11f, 0.9f), Option(3, 12f, 0.85f));
+            F mate1 = Fighter(10, 2, Option(2, 2f)); mate1.Held = true;
+            F mate2 = Fighter(11, 3, Option(3, 2f)); mate2.Held = true;
+            var lone = new HashSet<int> { 1 };
+            int[] picks = Commit.Commit(new[] { stray, mate1, mate2 }, NoExternal, NoPressure, lone, 0f, null, null);
+            Check(picks[0] == 2 || picks[0] == 3,
+                $"straggler ignored the group fight for a distant isolated enemy (picked {picks[0]})");
+        });
+        Test("very far straggler still joins the melee over a distant free straggler", () =>
+        {
+            // BattleBoard log case: #12 stood 17-33m from everything. The only
+            // FREE enemy was the other straggler (far, isolated); the melee
+            // enemies were all claimed. It must join the melee, not walk
+            // across the map for the mirror straggler.
+            F stray = Fighter(12, -1, Option(4, 33f, 1.2f), Option(2, 19f, 0.9f), Option(3, 20f, 0.85f));
+            F mate1 = Fighter(10, 2, Option(2, 2f)); mate1.Held = true;
+            F mate2 = Fighter(11, 3, Option(3, 2f)); mate2.Held = true;
+            var lone = new HashSet<int> { 4 };
+            int[] picks = Commit.Commit(new[] { stray, mate1, mate2 }, NoExternal, NoPressure, lone, 0f, null, null);
+            Check(picks[0] == 2 || picks[0] == 3,
+                $"far straggler hunted the mirror straggler across the map (picked {picks[0]})");
+        });
+        Test("close isolated enemy is still a valid target", () =>
+        {
+            // the 'by chance' case: two stragglers near each other should fight.
+            F stray = Fighter(9, -1, Option(1, 6f, 1.2f), Option(2, 11f, 0.9f));
+            F mate1 = Fighter(10, 2, Option(2, 2f)); mate1.Held = true;
+            var lone = new HashSet<int> { 1 };
+            int[] picks = Commit.Commit(new[] { stray, mate1 }, NoExternal, NoPressure, lone, 0f, null, null);
+            Check(picks[0] == 1, $"close isolated enemy was not committed (picked {picks[0]})");
+        });
+        Test("distant enemy mass is still committable at approach", () =>
+        {
+            // battle-start regression guard: enemies clustered (not lone) far
+            // away must still be picked, or nobody would ever advance.
+            F a = Fighter(1, -1, Option(10, 25f, 1f), Option(11, 26f, 0.9f));
+            int[] picks = Commit.Commit(new[] { a }, NoExternal, NoPressure, NoLone, 0f, null, null);
+            Check(picks[0] == 10 || picks[0] == 11, $"approach commit broken (picked {picks[0]})");
+        });
+        Test("saturated victim with no alternative piles on", () =>
+        {
+            // user rule: the cap applies only when the fighter can fight
+            // someone else. With enemy 10 the only fight left, a third
+            // attacker joins the pile instead of holding back.
             F a = Fighter(1, 10, Option(10)); a.Held = true;
             F b = Fighter(2, 10, Option(10)); b.Held = true;
             F support = Fighter(3, -1, Option(10));
-            Check(Plan(0f, a, b, support)[2] == -2, "third attacker piled on");
+            Check(Plan(0f, a, b, support)[2] == 10, "third attacker idled with no alternative fight");
+        });
+        Test("cap still applies when a free alternative exists", () =>
+        {
+            F a = Fighter(1, 10, Option(10)); a.Held = true;
+            F b = Fighter(2, 10, Option(10)); b.Held = true;
+            F support = Fighter(3, -1, Option(10, 3f), Option(11, 1f));
+            Check(Plan(0f, a, b, support)[2] == 11, "piled on despite a free enemy nearby");
+        });
+        Test("pile prefers the least saturated victim", () =>
+        {
+            F a = Fighter(1, 10, Option(10)); a.Held = true;
+            F b = Fighter(2, 10, Option(10)); b.Held = true;
+            F c = Fighter(3, 11, Option(11)); c.Held = true;
+            // 10 has two attackers, 11 has one: the free fighter should join 11
+            // through the normal share path, not pile onto 10.
+            F support = Fighter(4, -1, Option(10, 3f), Option(11, 3f));
+            Check(Plan(0f, a, b, c, support)[3] == 11, "joined the more saturated victim");
         });
         Test("blocked target without alternatives produces explicit HOLD", () =>
         {
@@ -430,7 +915,16 @@ internal static class SuggestionTests
             var combat = Context();
             F f = Fighter(1, 10, Option(10, 2f), Option(11, 1.5f));
             Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 0f, combat, null);
+            Check(Commit.TemporaryAttempts == 0 && !Commit.WantsTemporaryQuick(1, 11),
+                "a proposal was counted as a published switch");
             Commit.ConfirmPublished(1, 11, 0f);
+            Commit.ConfirmPublished(1, 11, 0.1f);
+            Check(Commit.TemporaryAttempts == 1 && Commit.WantsTemporaryQuick(1, 11), "published switch did not get a quick opening");
+            Commit.MarkTemporaryQuickStarted(1, 11);
+            Check(!Commit.WantsTemporaryQuick(1, 11), "the same window offered another quick opening");
+            Check(!Commit.RecordTemporaryHit(1, 10) && Commit.RecordTemporaryHit(1, 11)
+                && !Commit.RecordTemporaryHit(1, 11) && Commit.TemporarySuccesses == 1,
+                "success did not count exactly once for a hit on the alternate");
             f.Current = 11;
             Check(Commit.Commit(new[] { f }, NoExternal, NoPressure, NoLone, 0.4f, combat,
                 (actor, target, since) => target == 11)[0] == 10, "hit did not finish the temporary attack");
@@ -523,8 +1017,124 @@ internal static class SuggestionTests
             int[] reverse = Plan(0f, b, a);
             Check(forward[0] == reverse[1] && forward[1] == reverse[0], "input order changed arbitration");
         });
+        Test("the line meets end to end and never crosses its own matchups", () =>
+        {
+            var plan = Fight(Row(1, 1, 0f, 0f, 4, 1.15f).Concat(Row(11, 2, 3f, 2f, 4, 1.15f)).ToArray());
+            int previous = 0;
+            for (int id = 1; id <= 4; id++)
+            {
+                Check(plan.TryGetOrder(id, out var order) && order.Station.Active, $"#{id} has no line slot");
+                Check(order.Station.Assigned > previous, "matchups crossed or doubled in an even fight");
+                previous = order.Station.Assigned;
+                Check(order.Station.Slot.Y > (id - 1) * 1.15f + 0.5f, $"#{id} did not slide toward the enemy flank");
+            }
+        });
+        Test("surplus fighters double up without leaving an opponent free", () =>
+        {
+            var plan = Fight(Row(1, 1, 0f, 0f, 5, 1.15f).Concat(Row(11, 2, 3f, 0.9f, 3, 1.15f)).ToArray());
+            var taken = new List<int>();
+            for (int id = 1; id <= 5; id++)
+                if (plan.TryGetOrder(id, out var order)) taken.Add(order.Station.Assigned);
+            Check(taken.Distinct().Count() == 3 && taken.SequenceEqual(taken.OrderBy(x => x)), "uneven line left a gap or crossed");
+        });
+        Test("an uneven line is spread over the enemy line before the two meet", () =>
+        {
+            // Eight against five, still nine metres apart.
+            var plan = Fight(Row(1, 1, 0f, 0f, 8, 1.2f).Concat(Row(11, 2, 9f, 2f, 5, 1.2f)).ToArray());
+            var covered = new HashSet<int>();
+            for (int id = 1; id <= 8; id++)
+            {
+                Check(plan.TryGetOrder(id, out var order) && order.Station.Active, $"#{id} was not placed during the approach");
+                covered.Add(order.Station.Assigned);
+                float enemyAcross = 2f + (order.Station.Assigned - 11) * 1.2f;
+                Check(Math.Abs(order.Station.Slot.Y - enemyAcross) < 2.4f, $"#{id} was placed with nobody in front of him");
+                Check(order.Station.Slot.X > 0.5f, $"#{id} did not advance on his place");
+            }
+            Check(covered.Count == 5, "an opponent was left without anybody");
+        });
+        Test("a fight behind the enemy front is not chased out of the line", () =>
+        {
+            var station = new ManagedBattleLine.Station(ManagedBattleLine.Mode.Line, default, new Tactics.Point(1f, 0f));
+            var goal = station.FightPoint(default, new Tactics.Point(8f, 0f), 1.55f, 1.2f);
+            Check(goal.Length < 0.01f, "the fighter left his slot after a distant enemy");
+            var near = station.FightPoint(default, new Tactics.Point(2.2f, 0.3f), 1.55f, 1.2f);
+            Check(near.X > 0.5f && near.X <= 1.11f && Math.Abs(near.Y) <= 0.81f, "the step for a reachable enemy broke the leash");
+        });
+        Test("a blocked step goes around a teammate or waits, never shoves", () =>
+        {
+            var plan = new Groups();
+            var ahead = new Tactics.Point(1f, 0f);
+            var mate = new[] { new Tactics.Point(0.8f, 0f) };
+            var step = plan.KeepClearOfFights(1, default, ahead, 1f, _ => true, mate);
+            Check(step.Length > 0.9f && (mate[0] - step * 0.7f).Length >= 0.72f, "the step pushed into a teammate");
+            Check(plan.KeepClearOfFights(1, default, ahead, 1f, _ => false, mate).Length == 0f, "a boxed fighter shoved through");
+            Check((plan.KeepClearOfFights(1, default, ahead * -1f, 1f, _ => true, mate) - ahead * -1f).Length < 0.01f,
+                "stepping away was treated as shoving");
+        });
+        Test("a route through a fighting pair is not a fit", () =>
+        {
+            var plan = Fight(new Groups.Unit(1, 1, default, 1.55f),
+                new Groups.Unit(2, 1, new Tactics.Point(2.5f, -0.75f), 1.55f, 12),
+                new Groups.Unit(12, 2, new Tactics.Point(2.5f, 0.75f), 1.55f, 2),
+                new Groups.Unit(13, 2, new Tactics.Point(5f, 0f), 1.55f));
+            Check(plan.LineFit(1, 13) == -1, "targeting would run between two fighting agents");
+        });
+        Test("a lone fighter joins a friend who is fighting instead of starting a lost duel", () =>
+        {
+            var plan = Fight(new Groups.Unit(1, 1, default, 1.55f),
+                new Groups.Unit(2, 1, new Tactics.Point(4f, 6f), 1.55f, 12),
+                new Groups.Unit(12, 2, new Tactics.Point(5.3f, 6f), 1.55f, 2),
+                new Groups.Unit(13, 2, new Tactics.Point(7f, 0f), 1.55f),
+                new Groups.Unit(14, 2, new Tactics.Point(7f, 1.2f), 1.55f));
+            Check(plan.TryGetOrder(1, out var order) && order.Station.Mode == ManagedBattleLine.Mode.Regroup
+                && (order.Station.Slot - new Tactics.Point(4f, 6f)).Length < 1.3f, "the straggler did not head to his friend's side");
+        });
+        Test("a baited fighter gives ground for a moment but not without end", () =>
+        {
+            var plan = new Groups();
+            var front = new Tactics.Frontline();
+            int backing = 0, samples = 0;
+            for (int pass = 0; pass < 100; pass++)
+            {
+                var units = Row(1, 1, 0f, 0f, 3, 1.15f, pass % 2 == 0).Concat(Row(11, 2, 1.3f, 0f, 3, 1.15f)).ToList();
+                Refresh(plan, front, units, pass * 0.3f);
+                plan.TryGetOrder(2, out var order);
+                if (order.Station.Mode == ManagedBattleLine.Mode.Backing) backing++;
+                samples++;
+            }
+            Check(backing > 0 && backing < samples / 3, $"fallback ran {backing}/{samples} passes");
+        });
+        Test("an enemy at the back flags exposure without imposing a blind formation step", () =>
+        {
+            var self = default(Tactics.Point);
+            var target = new Tactics.Point(1.3f, 0f);
+            var threat = new Tactics.Point(-1.3f, 0f);
+            var plan = Fight(new Groups.Unit(1, 1, self, 1.55f, 11), new Groups.Unit(11, 2, target, 1.55f, 1),
+                new Groups.Unit(12, 2, threat, 1.55f, 1));
+            Check(plan.TryGetOrder(1, out var order) && order.Station.Mode == ManagedBattleLine.Mode.Exposed, "the exposed back was ignored");
+            var keeper = new ManagedBattleLine.Keeper();
+            Check(keeper.Step(order.Station, 0f, 1, self, target, true, 1.55f, out _, out _).Length < 0.01f,
+                "formation dictated a step rather than letting the local map find one");
+        });
         Console.WriteLine($"{_passed} suggestion/commitment regressions passed.");
         return 0;
+    }
+
+    private static IEnumerable<Groups.Unit> Row(int first, int team, float x, float y, int count, float gap, bool shaken = false)
+        => Enumerable.Range(0, count).Select(i => new Groups.Unit(first + i, team, new Tactics.Point(x, y + i * gap),
+            1.55f, -1, true, shaken));
+
+    private static void Refresh(Groups plan, Tactics.Frontline front, List<Groups.Unit> units, float now)
+    {
+        front.Update(units.Select(u => new Tactics.Body(u.Id, u.Team, u.Position.X, u.Position.Y)).ToList(), now);
+        plan.Update(units, front, now);
+    }
+
+    private static Groups Fight(params Groups.Unit[] units)
+    {
+        var plan = new Groups();
+        Refresh(plan, new Tactics.Frontline(), units.ToList(), 0f);
+        return plan;
     }
 
     private static Commit.CombatContext Context(bool canAttack = true)

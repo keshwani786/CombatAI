@@ -3,4 +3,6 @@
   <ItemGroup><Compile Include="../../CombatAI/ManagedChargeTargetPlanner.cs" Link="ManagedChargeTargetPlanner.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../../CombatAI/ManagedSuggestCommit.cs" Link="ManagedSuggestCommit.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../../CombatAI/ManagedGroupTactics.cs" Link="ManagedGroupTactics.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../../CombatAI/ManagedGroupCoordination.cs" Link="ManagedGroupCoordination.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../../CombatAI/ManagedBattleLine.cs" Link="ManagedBattleLine.cs" /></ItemGroup>
 </Project>

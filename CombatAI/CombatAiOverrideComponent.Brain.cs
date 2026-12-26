@@ -150,6 +150,9 @@ namespace CombatAI
         public static bool LastBrainCounterArmed;
 
         private float _brainClock;
+        private float _baitedAt = -99f;
+        // Just raised a guard early to a held attack or feint: the line lets him breathe.
+        internal bool Baited => _brainClock - _baitedAt < 0.6f;
         private float _panic;
         private int _failStreak;
         private bool _burnArmed;
@@ -467,8 +470,10 @@ namespace CombatAI
                 if (FightScript.Hazard > 0.25f)
                     FightScript.NoteErrorOffered();
             }
+            bool groupWindow = !ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission)
+                || ManagedAttackVeto(target, true) == null;
             bool counter = false;
-            if (!bite && x > -0.2f && _brainClock >= _nextInitiateAt && !CombatAiState.DefenseOnly && CombatAiState.BrainInitiative
+            if (groupWindow && !bite && x > -0.2f && _brainClock >= _nextInitiateAt && !CombatAiState.DefenseOnly && CombatAiState.BrainInitiative
                 && _duelState == DuelState.Approach && flatDist < MeleeReach()
                 && ownStage != Agent.ActionStage.AttackRelease)
             {
@@ -485,7 +490,7 @@ namespace CombatAI
             // (a cancellable hold or a feint) to put the holding player under
             // pressure instead of just waiting out the grace.
             bool press = false;
-            if (!bite && !counter && CombatAiState.BrainInitiative && !CombatAiState.DefenseOnly
+            if (groupWindow && !bite && !counter && CombatAiState.BrainInitiative && !CombatAiState.DefenseOnly
                 && _duelState == DuelState.Approach && flatDist < MeleeReach()
                 && ownStage != Agent.ActionStage.AttackRelease && _brainClock >= _nextInitiateAt
                 && DuelRng.NextDouble() < S1PressChance)
@@ -514,7 +519,8 @@ namespace CombatAI
         {
             bool quickReady = pStage == Agent.ActionStage.AttackQuickReady;
             float pWatch = MathF.Clamp(ReviewWatchBase + ReviewWatchGain * _caution + (quickReady ? ReviewQuickReadyWatch : 0f), 0f, 0.85f);
-            float pRisk = quickReady ? 0f : ReviewRiskBase * (1f - _caution);
+            float pRisk = quickReady || ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission)
+                ? 0f : ReviewRiskBase * (1f - _caution);
             double r = DuelRng.NextDouble();
             if (r < pWatch)
             {
@@ -601,7 +607,8 @@ namespace CombatAI
             string outcome;
             bool canAttack = !CombatAiState.DefenseOnly && CombatAiState.BrainInitiative
                 && _duelState == DuelState.Approach && flatDist < MeleeReach()
-                && ownStage != Agent.ActionStage.AttackRelease;
+                && ownStage != Agent.ActionStage.AttackRelease
+                && (!ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission) || ManagedAttackVeto(target, true) == null);
             if (inBuffer)
             {
                 // Post-read/post-cap window: we do not fall for new feints --
@@ -736,6 +743,7 @@ namespace CombatAI
                 return;
             if (_duelState == DuelState.Windup || _duelState == DuelState.FeintCancel || _duelState == DuelState.FeintReady)
                 EnterApproach(false);
+            if (tag != "WATCH") _baitedAt = _brainClock;
             _defCommitState = 2;
             _defCommitFlag = flag;
             _repointFlag = Agent.MovementControlFlag.None;
@@ -1153,9 +1161,13 @@ namespace CombatAI
             float logit = BrainMath.Logit(CombatAiTune.BlockNeutral) + script + cluster + distract;
             float p = MathF.Clamp(BrainMath.Sigmoid(logit), S3Min, S3Max);
             int cancels = GroupFeintCancels(releaser);
-            float feintPen = MathF.Min(cancels * GroupFeintCancelPenalty, GroupFeintCancelPenaltyMax);
+            float cancelPenalty = ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission)
+                ? 0.18f : GroupFeintCancelPenalty;
+            float feintPen = MathF.Min(cancels * cancelPenalty, GroupFeintCancelPenaltyMax);
             float sideF = side ? GroupSideBlockFactor : 1f;
             p = p * sideF - feintPen;
+            if (side && releaser != null && ManagedSuggestCommit.IsTemporaryTarget(releaser.Index, Agent.Index))
+                p -= ManagedGroupTactics.TemporarySideSurprise;
             // 4z spice: the attacker's observed move type tunes the roll --
             // normals blocked less, held swings fallen for MORE (the group
             // profile owns the deltas; outside it they are 0 = no-op).

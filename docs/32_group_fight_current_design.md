@@ -1,5 +1,15 @@
 # CombatAI Group Fight
 
+**24 Dec 2026:** the fighting-line layer in `39_battle_line.md` now decides
+placement, matchups, close movement and no-shove behaviour once a group is
+within 12 m. Where this document differs, 39 is current.
+
+**22 Dec 2026 status:** `33_group_fight_player_guide.md` is the source for the
+current design PDF and the full `ai147` playtest review. It distinguishes
+shared rules, production behavior, and BattleBoard's approximate exchange
+model. The historical ai143-ai146 cases below are background, not evidence
+that the latest movement passes in-game.
+
 ## 01 | The design at a glance
 
 **Goal:** A group should push and fight as a loose line, not as a collection of duels. Each fighter should cover a useful opponent, stay close enough to the others to help, and be able to fight or defend without rigid slots or forced camera locks.
@@ -15,8 +25,8 @@
 ### Scope and status
 
 - **Implemented:** Managed arena Group Fight and qualifying foot-melee field Charge. The default suggestion/commitment path and native-shaped movement are covered here; legacy and fixed-target test modes use different selection rules.
-- **Verified off-game:** 42 regressions cover commitment, frontal approach, local relief, close movement, rejoin, guard eligibility and facing priority. Debug build `fc154341` deploys with zero errors and four existing unreachable-code warnings.
-- **Not verified in-game:** ai144 and ai145 were recorded on the previous build and show repeated loss of contact in 20v20. This revision has not been tested in Bannerlord. The diagrams describe intended behavior.
+- **Verified off-game:** 60 suggestion/commitment regressions, exchange checks, and BattleBoard 8v8/20v20 smoke runs passed.
+- **In-game, ai147:** In shielded 6v6 and 10v10, about 96% of close pair samples have a zero movement goal. The combat FSM is active, but managed AI feints are disabled. Post-contact movement and field parity are not accepted.
 
 ## 02 | Who owns what
 
@@ -70,9 +80,9 @@ Arbitration reserves live AI commitments, outside claims and temporary primaries
 
 ### Advance and stage
 
-- **Advance:** Blend intercept direction with local group forward. Slow leaders, spread laterally by current rank, and maintain a formation weight near contact. The arena advance cap is 14 m per local group; the field is not squeezed into that cap.
+- **Advance:** Group-led `Assemble`/`Advance`/`Rejoin`/`Contact` orders generally precede target commitment. Groups choose enemy groups and respond to an approach. Individual chase blends group forward and intercept direction as contact develops.
 - **Front:** First contact anywhere along the group does not reverse the rest of the line. Fighters outside the close gate (3x reach) keep closing with a limited lane correction.
-- **Fight:** Step into reach, then hold unless a small correction can improve shoulder alignment without losing reach. Make room under visible close pressure only if it does not pull the fighter behind the line. No random orbit or timed retreat to a fixed range.
+- **Fight:** Step into reach. Between exchanges, allow bounded press, give-ground, edge flanking, and formation-repair steps on real cues. Overextended outliers can pull back into a clear gap. The hold fallback still dominates in the in-game sample.
 
 ### What actually holds the line
 
@@ -84,9 +94,9 @@ The nearby line guides the closing step but yields if it would strand the fighte
 
 ### A local frame, not a formation slot
 
-- Link nearby same-team managed foot fighters and the player within 7 m. Major disconnected groups get separate axes and depths. Other targetable enemies can influence the front without becoming members of a friendly charge group.
-- The forward axis is directed toward the nearby enemy group before contact. Keep the prior axis once local contact starts (6 m enter / 8 m exit), so two overlapping groups do not suddenly reverse their line. Lateral is perpendicular to forward; depth uses the median friendly projection.
-- Immediate left and right neighbors define a lateral reference; an edge fighter uses a 1.15 m offset. The lane is relative and yields to strike reach. Local correction has a dead zone so minor spacing changes do not create constant movement.
+- Proximity links use 4 m same-team chaining. Formation is separate: shoulder-to-shoulder fragments use relative teammate facing and positions. Each contiguous formation is an effective group; one covering the whole proximity group makes it complete.
+- The biggest effective group is super-effective only if it exceeds all other effective groups combined. The straight contact line uses the two confronting super-effective groups, not outliers. If either side loses one, exchanges are local. The gold overlay isn't a movement command.
+- The remembered movement frame is not a formation-facing rule. Neighbors define a lateral reference and fragments can face differently. Repair keeps the opponent in reach and in front of both the fighter's view and the joining line.
 
 ### Rejoin without dropping defense
 
@@ -109,13 +119,15 @@ A separated fighter can answer a validated, comparably close incoming opponent w
 
 At engagement distance, a blocking primary can justify a short switch to an unblocked, in-view alternate inside 1.1x strike reach. The FSM must actually be ready. The planner checks path-validated options and availability, and reserves the primary throughout. A pending proposal changes neither movement nor the timer until the matrix publishes it.
 
-The accepted attack window is 2.5 s. On hit, expiry or invalid target it completes an existing action before returning if the primary is still usable. Fresh threats or coverage can invalidate an unheld diversion. Normal cooldown is 4 s after a hit or 6 s otherwise. Switching targets does not start a movement cycle.
+The accepted attack window is 2.5 s and grants one quick opening if still safe. On hit, expiry or invalid target it completes an existing action before returning if the primary is still usable. Fresh threats or coverage can invalidate an unheld diversion. Normal cooldown is 4 s after a hit or 6 s otherwise. Bannerlord `[TEMP-STATS]` records confirmed melee hits; BattleBoard counts unguarded releases as a proxy.
 
 ## 08 | Evidence and acceptance
 
 <!-- diagram: measurements -->
 
 ### What is known
+
+In ai147 many fighters keep their targets and start attacks, but movement is mostly static once close. At or below 1.55 m, `[GPAIR]` records zero goal in 2,846/2,983 6v6 samples and 3,305/3,443 10v10 samples. This is sampled pre-FSM intent, not final engine movement. Compare proposed goal, post-FSM input and actual displacement before attributing every standstill to animation or navmesh.
 
 The chart is from ai143. In the later ai144 and ai145 tests, a different failure appeared: shared contact rejected path-valid targets, entire ranks released assignments, and support movement broke the advance. In ai145 pass 34, multiple fighters had 18 valid paths and no eligible suggestion. The fix separates movement preference from target validity.
 
@@ -132,10 +144,12 @@ The prior default legacy-planner suite still has a documented baseline crossed-p
 ### Review by responsibility
 
 - `ManagedChargeTargeting.cs`: mission sampling, player focus integration, pressure and candidates, path validation, `_owned` publication, `[MCCOVER]` and `[MCFRONT]`.
-- `ManagedGroupTactics.cs`: engine-free focus, proximity groups, persistent forward axis, local depth/lateral interval, and rejoin geometry.
+- `ManagedGroupTactics.cs`: engine-free focus, proximity and relative-facing formation perception, contact geometry, and guard/facing gates.
+- `ManagedGroupCoordination.cs`: group opponent, opening orders, formation memory, relief, repair, exchange footwork, and active-pair clearance.
 - `ManagedSuggestCommit.cs`: threat precedence, claim arbitration, retention, HOLD and temporary lifecycle. `ManagedChargeTargetPlanner.cs` supplies candidate data, grade/validation helpers and the legacy algorithm.
 - `CombatAiOverrideComponent.GroupFight.cs`: uses local front and live matrix target for advance, close, hold, align, retreat under pressure, and rejoin; logs `[NMOVE]` / `[TACT]`.
 - `CombatAiOverrideComponent.GroupTarget.cs`, `.Brain.cs`, and the root component: defender counts, FSM timing, attack gating and target-free defense. `AgentClearance.cs` retains wall, body, path and stuck handling.
+- `sim/BattleBoard`: linked perception/coordination/targeting plus 2D adapters and a separate timed ready/hold/release/block/recover model. It does not execute the production attack FSM or prove hit timing.
 - `tools/ManagedChargePlannerTest`: deterministic checks on linked production sources. Run `dotnet run --project tools/ManagedChargePlannerTest -- suggest`.
 
 ### What remains unfinished
@@ -146,3 +160,37 @@ The prior default legacy-planner suite still has a documented baseline crossed-p
 - The next milestone is **user-confirmed coverage and cohesion after contact**, not another claim of completion based on compilation alone.
 
 **Background reading:** 28 (native charge), 29 (movement history), 30 (targeting history), 31 (pre-ai143 contract). This document supersedes their descriptions of player coverage and close movement.
+
+## Appendix | Future design plan (Dec 2026, pre-WAIO)
+
+WAIO (Warband AI Overhaul) is unreleased for months and its author shares no
+code yet. Its published mechanics and the user's design converge on a layered
+architecture; record it here as the agreed direction. Full reference-notes in
+`34_warband_ai_reference.md`; the whiteboard simulator (`35` / `sim/`) is the
+first deliverable.
+
+**The author's movement is a from-scratch system built after decoding
+Warband's engine — one owned movement layer, no native interference. In
+Bannerlord we additionally own facing/camera control, which WAIO does not
+use.**
+
+Dependency order — each layer needs the one below it:
+
+1. **Geometric perception (foundation).** Per agent: where friends are
+   (shoulders, gaps, distances), where the friendly line is, where the enemy
+   line is, and the **line of contact** — where the sides actually meet and
+   how it is moving. Consequence evaluation: if I push forward or turn to
+   block, whose reach does my flank or back enter; if I give ground, do I
+   open a gap. A straight contact diagnostic and local exposure checks now
+   exist; richer consequence prediction is still open.
+2. **State/brain.** Aggression driven by local balance, losses and wounds;
+   awareness with capacity and memory scaled by skill. Meaningless without
+   layer 1 — "push" is undefined unless the agent knows what pushing costs.
+3. **Movement execution.** One owned movement system translating decisions
+   into motion; facing control (free look bounded to the matchup, direct aim
+   in attack) is our extra leverage.
+4. **Combat decisions.** Attack/defense timing; the most mature layer today.
+
+The present target/commitment system sits across layers 2-4 and stays. What
+changes: movement stops being timer/rule-driven and becomes state-driven on
+top of real perception.

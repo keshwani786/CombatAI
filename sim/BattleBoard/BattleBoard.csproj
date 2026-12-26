@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <AssemblyName>BattleBoard</AssemblyName>
+    <RootNamespace>BattleBoard</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../CombatAI/ManagedChargeTargetPlanner.cs" Link="ManagedChargeTargetPlanner.cs" />
+    <Compile Include="../../CombatAI/ManagedSuggestCommit.cs" Link="ManagedSuggestCommit.cs" />
+    <Compile Include="../../CombatAI/ManagedGroupTactics.cs" Link="ManagedGroupTactics.cs" />
+    <Compile Include="../../CombatAI/ManagedGroupCoordination.cs" Link="ManagedGroupCoordination.cs" />
+    <Compile Include="../../CombatAI/ManagedBattleLine.cs" Link="ManagedBattleLine.cs" />
+    <Compile Include="../../CombatAI/FootMovement.cs" Link="FootMovement.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Raylib-cs" Version="7.0.1" />
+  </ItemGroup>
+</Project>

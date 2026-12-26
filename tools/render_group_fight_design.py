@@ -114,18 +114,117 @@ def coverage(c, w):
     text(c, "Top-down view: arrows show who intends to fight whom.", w / 2, 16, 9, MUTED, FONT, True)
 
 
+def dots(c, mid, y, xs, color=GREEN, radius=6):
+    for x in xs:
+        marker(c, mid + x, y, color=color, radius=radius)
+
+
+def panels(c, w, titles):
+    mids = [(i + 0.5) * w / len(titles) for i in range(len(titles))]
+    for i, (mid, title) in enumerate(zip(mids, titles)):
+        text(c, title, mid, 150, 9, GREEN, BOLD, True)
+        if i:
+            rule(c, i * w / len(titles), 28, i * w / len(titles), 145)
+    return mids
+
+
+def distribution(c, w):
+    a, b, d = panels(c, w, ("SAME NUMBERS", "WE HAVE MORE", "THEY HAVE MORE"))
+    dots(c, a, 110, (-51, -17, 17, 51), RED)
+    dots(c, a, 62, (-51, -17, 17, 51))
+    for x in (-51, -17, 17, 51):
+        arrow(c, a + x, 72, a + x, 99)
+    dots(c, b, 110, (-36, 0, 36), RED)
+    dots(c, b, 62, (-45, -27, -9, 9, 27, 45))
+    for x, y in ((-45, -36), (-27, -36), (-9, 0), (9, 0), (27, 36), (45, 36)):
+        arrow(c, b + x, 71, b + y, 100)
+    dots(c, d, 110, (-56, -28, 0, 28, 56), RED)
+    dots(c, d, 62, (-42, 0, 42))
+    for x, y in ((-42, -56), (0, 0), (42, 56)):
+        arrow(c, d + x, 71, d + y, 100)
+    text(c, "Red: enemy     Green: your side     Arrows: the man each one takes", w / 2, 16, 9, MUTED, FONT, True)
+
+
 def line_movement(c, w):
-    x0, x1 = 30, 294
-    for y, color, name in ((132, RED, "ENEMY FRONT"), (84, GREEN, "FRIENDLY FRONT"), (40, MUTED, "RECOVERY EDGE")):
-        rule(c, x0, y, x1, y, color, 0.8)
-        text(c, name, x1 + 17, y - 3, 9, color, BOLD)
-    for x in (64, 125, 186, 247):
-        marker(c, x, 132, color=RED, radius=7)
-        marker(c, x, 57 if x == 186 else 84, color=GREEN, radius=7)
-    arrow(c, 186, 68, 186, 83)
-    text(c, "close", 195, 69, 8, GREEN)
-    text(c, "Neighbors stay in place", x1 + 17, 107, 9, MUTED)
-    text(c, "Move for range, alignment or pressure. No timed retreat.", 27, 15, 8, MUTED)
+    a, b = panels(c, w, ("SHIFT TOGETHER", "DON'T CHASE"))
+    dots(c, a, 112, (-80, -48, -16, 16), RED, 7)
+    dots(c, a, 58, (-40, -8, 24, 56))
+    for x in (-40, -8, 24, 56):
+        arrow(c, a + x - 8, 66, a + x - 34, 90)
+    dots(c, b, 100, (-45, -5), RED, 7)
+    dots(c, b, 62, (-45, -5, 35))
+    marker(c, b + 62, 130, color=RED, radius=7)
+    arrow(c, b + 62, 120, b + 92, 132, RED, True)
+    arrow(c, b + 35, 72, b + 2, 92)
+    text(c, "Runs away", b + 66, 108, 8.5, RED, FONT, True)
+    text(c, "Stay, and help the man beside you instead.", b, 34, 9, MUTED, FONT, True)
+
+
+def no_shove(c, w):
+    a, b = panels(c, w, ("A FRIEND IS IN THE WAY", "A FIGHT IS IN THE WAY"))
+    marker(c, a, 125, color=RED, radius=9)
+    marker(c, a, 85, color=GREEN, radius=9)
+    marker(c, a, 42, "ME", GREEN, 11)
+    arrow(c, a + 9, 50, a + 38, 82)
+    arrow(c, a + 38, 82, a + 13, 116)
+    rule(c, a - 6, 58, a + 6, 70, RED, 2)
+    rule(c, a - 6, 70, a + 6, 58, RED, 2)
+    marker(c, b - 40, 85, color=GREEN, radius=9)
+    marker(c, b + 2, 85, color=RED, radius=9)
+    rule(c, b - 30, 85, b - 8, 85, GOLD, 3)
+    marker(c, b - 19, 42, "ME", GREEN, 11)
+    marker(c, b + 4, 128, color=RED, radius=9)
+    arrow(c, b - 8, 46, b + 36, 72)
+    arrow(c, b + 36, 72, b + 12, 118)
+    text(c, "Go around, or wait. Never push.", w / 2, 16, 9, MUTED, FONT, True)
+
+
+def rescue(c, w):
+    a, b = panels(c, w, ("ALONE: JOIN A FRIEND", "PINCHED: STEP, THEN COVER BOTH"))
+    marker(c, a - 72, 48, "ME", GREEN, 11)
+    marker(c, a + 36, 90, color=GREEN, radius=9)
+    marker(c, a + 36, 124, color=RED, radius=9)
+    for x in (-66, -36):
+        marker(c, a + x, 124, color=RED, radius=9)
+    arrow(c, a - 60, 54, a + 8, 86)
+    marker(c, b - 14, 82, "ME", GREEN, 11)
+    marker(c, b - 14, 123, "A", RED, 10)
+    marker(c, b - 39, 47, "B", RED, 10)
+    arrow(c, b - 2, 82, b + 54, 82, GOLD, True)
+    marker(c, b + 65, 82, color=GREEN, radius=8)
+    rule(c, b + 61, 87, b - 3, 122, MUTED)
+    rule(c, b + 61, 77, b - 27, 48, MUTED)
+    arrow(c, b + 55, 82, b + 17, 83)
+    text(c, "Dashed: exit. Green arrow: new look.", b, 16, 9, MUTED, FONT, True)
+
+
+def give_ground(c, w):
+    for mid, ys, enemy, note in zip(
+            panels(c, w, ("1. ONE BACKS OFF", "2. NEIGHBOURS EASE", "3. PUSH AGAIN")),
+            ((82, 48, 82), (68, 48, 68), (92, 92, 92)),
+            (116, 116, 128),
+            ("fooled or hit", "no hole in the line", "when they give way")):
+        dots(c, mid, enemy, (-34, 0, 34), RED, 8)
+        for x, y in zip((-34, 0, 34), ys):
+            marker(c, mid + x, y, color=GREEN, radius=8)
+        text(c, note, mid, 18, 9, MUTED, FONT, True)
+
+
+def numbers(c, w):
+    rows = (("Share of samples", "8v8 before", "8v8 now", "20v20 before", "20v20 now"),
+            ("Beside a teammate", "92%", "91%", "89%", "93%"),
+            ("Shoving a friend", "0%", "0%", "0%", "0%"),
+            ("Enemy at their back", "0%", "0%", "4%", "3%"),
+            ("Enemy within reach", "83%", "83%", "59%", "61%"))
+    xs = (20, 195, 280, 370, 460)
+    for n, row in enumerate(rows):
+        y = 140 - n * 27
+        for i, (x, value) in enumerate(zip(xs, row)):
+            head = n == 0 or i == 0
+            text(c, value, x if i == 0 else x + 18, y, 8.5 if n == 0 else 11,
+                 GREEN if n and i in (2, 4) else INK, BOLD if head or i in (2, 4) else FONT, i > 0)
+        rule(c, 16, y - 9, w - 16, y - 9)
+    text(c, "8v8 line / 20v20 scatter. Green columns show the current build.", w / 2, 10, 8.5, MUTED, FONT, True)
 
 
 def attack_defense(c, w):
@@ -144,26 +243,24 @@ def attack_defense(c, w):
 
 
 def facing(c, w):
-    for i, (title, sub, angle) in enumerate((
-        ("FREE LOOK", "Keep both in view", 112),
-        ("ATTACK", "Aim at your target", 90),
-        ("SIDE BLOCK", "Face the incoming swing", 141),
-    )):
-        mid = (i + 0.5) * w / 3
-        text(c, title, mid, 148, 9, GREEN, BOLD, True)
-        text(c, sub, mid, 22, 9, MUTED, FONT, True)
-        marker(c, mid, 53, "F", GREEN, 10)
-        marker(c, mid, 121, "A", RED, 10)
-        marker(c, mid - 52, 95, "B", RED, 10)
-        a = math.radians(angle)
-        arrow(c, mid + 12 * math.cos(a), 53 + 12 * math.sin(a),
-              mid + 52 * math.cos(a), 53 + 52 * math.sin(a), RED if i == 2 else GREEN)
-        if i == 0:
-            for end in (58, 155):
-                a = math.radians(end)
-                rule(c, mid + 12 * math.cos(a), 53 + 12 * math.sin(a),
-                     mid + 56 * math.cos(a), 53 + 56 * math.sin(a), MUTED, 0.6)
-    text(c, "F: fighter     A: committed opponent     B: nearby threat", w / 2, 8, 8, MUTED, FONT, True)
+    a, b, d = panels(c, w, ("1. START", "2. CHECK THE ROUTE", "3. TEST YOUR AIM"))
+    for mid in (a, b, d):
+        marker(c, mid + 57, 133, "A", RED, 10)
+        marker(c, mid - 40, 81, "B", RED, 10)
+    marker(c, a + 5, 49, "F", GREEN, 10)
+    arrow(c, a + 5, 62, a + 5, 106)
+    text(c, "Both are ahead", a, 24, 9, MUTED, FONT, True)
+    marker(c, b + 5, 49, radius=4)
+    arrow(c, b + 9, 57, b + 28, 106, MUTED, True)
+    marker(c, b + 17, 80, radius=4)
+    marker(c, b + 29, 109, "F", GREEN, 10)
+    text(c, "Check halfway and at arrival", b, 24, 9, MUTED, FONT, True)
+    marker(c, d + 29, 109, "F", GREEN, 10)
+    arrow(c, d + 39, 117, d + 48, 125)
+    rule(c, d + 19, 104, d - 28, 86, RED, 1)
+    text(c, "B is behind: reject the push", d, 24, 9, RED, BOLD, True)
+    text(c, "F: fighter    A: committed opponent    B: nearby enemy    Dashed arrow: proposed step",
+         w / 2, 8, 8, MUTED, FONT, True)
 
 
 def watch_for(c, w):
@@ -184,7 +281,26 @@ def watch_for(c, w):
     text(c, "The front can shift without losing contact between neighbors.", w / 2, 16, 9, MUTED, FONT, True)
 
 
-FIGURES = {f.__name__: f for f in (overview, coverage, line_movement, attack_defense, facing, watch_for)}
+def roadmap(c, w):
+    layers = [
+        ("PAIR THE STEP AND LOOK", "spot a closing flank and protect both bearings", GREEN),
+        ("TEST IN BANNERLORD", "confirm the feet and camera follow the plan", GREEN),
+        ("NERVE AND SECOND ROW", "next", MUTED),
+        ("ATTACK TOGETHER", "later", MUTED),
+    ]
+    bw, bh, gap = 300, 26, 9
+    for i, (title, sub, color) in enumerate(layers):
+        x = 16 + i * 46
+        y = 122 - i * 40
+        c.setFillColor(white)
+        c.setStrokeColor(color)
+        c.roundRect(x, y, bw, bh, 6, stroke=1, fill=1)
+        text(c, title, x + 10, y + 17, 9, INK, BOLD)
+        text(c, sub, x + 10, y + 7, 7.5, MUTED)
+        if i < len(layers) - 1:
+            arrow(c, x + bw - 22, y + 2, x + bw - 2, y - 12, color)
+FIGURES = {f.__name__: f for f in (overview, distribution, coverage, line_movement, no_shove, rescue,
+                                   give_ground, attack_defense, facing, numbers, watch_for, roadmap)}
 BODY = ParagraphStyle("body", fontName=FONT, fontSize=14, leading=20.5, textColor=INK)
 SUB = ParagraphStyle("sub", fontName=BOLD, fontSize=14, leading=19, textColor=GREEN)
 

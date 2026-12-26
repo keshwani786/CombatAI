@@ -179,14 +179,15 @@ namespace CombatAI
         // stale threats and no free-look.
         private void GroupThreatScan(Mission m)
         {
-            if (_brainClock - _gfScanAt < 0.15f)
+            bool managed = ManagedChargeTargeting.AgentInManagedScope(Agent, m);
+            if (_brainClock - _gfScanAt < (managed ? 0.10f : 0.15f))
                 return;
             _gfScanAt = _brainClock;
             _gfNearest = null;
             _gfNearestDist = float.MaxValue;
             _gfLookScan.Clear();
-            bool managed = ManagedChargeTargeting.AgentInManagedScope(Agent, m);
             bool managedArena = managed && ManagedChargeTargeting.ArenaActive(m);
+            float scanRange = managed ? Math.Max(ThreatRange, LocalFootMap.NearbyRange) : ThreatRange;
             foreach (Agent e in m.Agents)
             {
                 if (!CombatLive(e) || e == Agent || (e.IsMainAgent && !managed) || !Agent.IsEnemyOf(e))
@@ -195,12 +196,12 @@ namespace CombatAI
                     continue;
                 float d = (e.Position.AsVec2 - Agent.Position.AsVec2).Length;
                 if (d < _gfNearestDist) { _gfNearestDist = d; _gfNearest = e; }
-                if (d <= ThreatRange)
+                if (d <= scanRange)
                     _gfLookScan.Add((e, d));
             }
             _gfLookScan.Sort((x, y) => x.d.CompareTo(y.d));
             _gfLook.Clear();
-            for (int i = 0; i < _gfLookScan.Count && i < MaxThreats; i++)
+            for (int i = 0; i < _gfLookScan.Count && i < MaxThreats && _gfLookScan[i].d <= ThreatRange; i++)
                 _gfLook.Add(_gfLookScan[i].e);
         }
 

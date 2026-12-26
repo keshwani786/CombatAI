@@ -175,7 +175,7 @@ namespace CombatAI
         // is in flight". 0.15-0.45s keeps the rally rhythm.
         private const float AfterAttackThinkMin = 0.15f;
         private const float AfterAttackThinkMax = 0.45f;
-        private const float DuelRecoverSeconds = 0.15f;
+        private const float DuelRecoverSeconds = ManagedGroupTactics.ExchangeRecoverSeconds;
         private const float DuelWindupFailsafe = 0.9f;
         private const float FeintCancelTimeout = 0.45f;   // give up the cancel if the ready still hasn't dropped
         private const float FeintReReadyFailsafe = 0.7f;  // bail if the new direction never readies
@@ -545,6 +545,9 @@ namespace CombatAI
         private float _feintRateScale = 1f;     // 0.5 for outnumbered defenders
         private bool _chainDecided;             // defense decided for this swing chain (not per feint leg)
         private int _defCommitState;            // 0=none 1=armed(waiting commitAt) 2=holding the read
+        private int _groupHoldBiteTarget = -1;
+        private bool _groupHoldBiteRolled;
+        private float _groupHoldBiteUntil;
         private Agent.MovementControlFlag _defCommitFlag;
         private float _defCommitAt;             // ready-elapsed when the committed block starts
         private float _noAttackElapsed;         // time since target left all attack stages
@@ -1187,6 +1190,7 @@ namespace CombatAI
             _rigStuckLogCount = 0;
             _rigEscLogCount = 0;
             _nmLogCount = 0;                   // ai141: [NMOVE]/[TACT] budgets per mission
+            _managedFacingLogs = _managedPressureLogs = 0;
             _tactLogCount = 0;
             _glockLogCount = 0;                // Session 64/65 group budgets
             _gswingLogCount = 0;
@@ -1196,6 +1200,7 @@ namespace CombatAI
             _ffLogCount = 0;                   // FaceFrame experiment [FACEFRAME] budget
             CombatAiMissionBehavior.ResetGroupLogBudget();
             AgentClearance.ResetLogBudgets();
+            AgentGroundMap.ResetLogBudget();
             CombatAiState.DodgeOpportunityCount = 0;
             CombatAiState.OurDodgeStartCount = 0;
             CombatAiState.ForeignDodgeYieldCount = 0;
@@ -1241,6 +1246,14 @@ namespace CombatAI
                 InterceptedEventFlagTicks++;
             if (movementFlag != Agent.MovementControlFlag.None)
                 InterceptedMovementFlagTicks++;
+
+            if (_movementInfoDriving)
+            {
+                eventFlag = Agent.EventControlFlag.None;
+                movementFlag = Agent.MovementControlFlag.None;
+                inputVector = _movementInfoInput;
+                return;
+            }
 
             if (_targetHookTestNative) return;
 
@@ -1617,7 +1630,8 @@ namespace CombatAI
                 _dodgeCooldown -= dt;
 
             bool managedGroup = ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission);
-            Agent.ActionStage pStage = target.GetCurrentActionStage(1);
+            Agent.ActionStage observedStage = target.GetCurrentActionStage(1);
+            Agent.ActionStage pStage = observedStage;
             // group fight: an enemy swinging/feinting at SOMEONE ELSE is not our business
             if (managedGroup ? IsSwingStage(pStage) && !ManagedGuardThreat(target,
                     pStage != Agent.ActionStage.AttackRelease, pStage == Agent.ActionStage.AttackRelease)
@@ -1640,6 +1654,7 @@ namespace CombatAI
             if (CombatAiState.GroupFightMode && !target.IsMainAgent
                 && (_prevPlayerStage == Agent.ActionStage.AttackReady
                     || _prevPlayerStage == Agent.ActionStage.AttackQuickReady)
+                && (!managedGroup || (_groupHoldBiteTarget == target.Index && !IsSwingStage(observedStage)))
                 && pStage != Agent.ActionStage.AttackReady
                 && pStage != Agent.ActionStage.AttackQuickReady
                 && pStage != Agent.ActionStage.AttackRelease)
@@ -1747,6 +1762,13 @@ namespace CombatAI
             bool ownInAttack = ownStage == Agent.ActionStage.AttackReady
                 || ownStage == Agent.ActionStage.AttackQuickReady
                 || ownStage == Agent.ActionStage.AttackRelease;
+            bool observedReady = managedGroup && (observedStage == Agent.ActionStage.AttackReady || observedStage == Agent.ActionStage.AttackQuickReady);
+            if (_groupHoldBiteTarget != target.Index || !observedReady)
+            {
+                _groupHoldBiteTarget = target.Index;
+                _groupHoldBiteRolled = false;
+                _groupHoldBiteUntil = 0f;
+            }
 
             // An unblockable kick beats everything the brain can decide this
             // tick: the evade runs BEFORE the brain, or a brain-decided block
@@ -2225,7 +2247,7 @@ namespace CombatAI
                             && DuelRng.NextDouble() < HoldFallMisreadShare)))
                 {
                     if (managedGroup)
-                        _managedGuardFacing = FlatUnit(sideThreat.Position.AsVec2 - Agent.Position.AsVec2);
+                        SetManagedGuardFacing(sideThreat);
                     return GroupMisreadLine(def);
                 }
                 if (sideOk)
@@ -2242,7 +2264,7 @@ namespace CombatAI
                     }
                     _freeStance = false;
                     if (managedGroup)
-                        _managedGuardFacing = FlatUnit(sideThreat.Position.AsVec2 - Agent.Position.AsVec2);
+                        SetManagedGuardFacing(sideThreat);
                     if (sideThreat.IsMainAgent)
                         PlayerCombatModel.MarkDefense(PlayerCombatModel.DefReactBlock);
                     if (_duelState == DuelState.Windup)
@@ -2415,8 +2437,30 @@ namespace CombatAI
                     if (pStage == Agent.ActionStage.AttackRelease)
                         return ApproachMoveFor(flatDist);
 
+                    if (managedGroup && !CombatAiState.DefenseOnly && !ownInAttack
+                        && ManagedSuggestCommit.WantsTemporaryQuick(Agent.Index, target.Index)
+                        && CanTakeTemporaryAttack(target) && GroupCanStartAttack(target))
+                    {
+                        _attackReason = "temp-quick";
+                        StartDuelAttack(DuelAttackKind.Quick);
+                        if (CommitmentActionInFlight) ManagedSuggestCommit.MarkTemporaryQuickStarted(Agent.Index, target.Index);
+                        return _attackDir;
+                    }
+
                     if (pStage == Agent.ActionStage.AttackReady || pStage == Agent.ActionStage.AttackQuickReady)
                     {
+                        if (managedGroup && !target.IsMainAgent && !ownInAttack
+                            && InThreatReach(target) && _playerReadyElapsed >= ManagedGroupTactics.HoldBiteAfterSeconds)
+                        {
+                            if (!_groupHoldBiteRolled)
+                            {
+                                _groupHoldBiteRolled = true;
+                                if (DuelRng.NextDouble() < ManagedGroupTactics.HoldBiteChance)
+                                    _groupHoldBiteUntil = _brainClock + ManagedGroupTactics.HoldBiteGuardSeconds;
+                            }
+                            if (_brainClock < _groupHoldBiteUntil)
+                                return BlockFlagVs(target, target.GetCurrentActionDirection(1));
+                        }
                         // Opportunist quick-attack into their windup (rolled on the
                         // swing edge) fires immediately.
                         if (_opportunistAllowed && GroupCanStartAttack(target))
@@ -2567,7 +2611,7 @@ namespace CombatAI
                                     && PlayerCombatModel.InCancelGap))
                             && !(_feintPlanned && !_feinted)
                             && _duelTimer >= _duelHoldSeconds
-                            && _duelTimer < _duelHoldSeconds + DoubleHoldExtraSeconds)
+                            && _duelTimer < _duelHoldSeconds + (managedGroup ? 0.22f : DoubleHoldExtraSeconds))
                             return _attackDir | WindupMoveFor(flatDist);
 
                         if (_duelTimer >= _duelHoldSeconds)
@@ -2697,6 +2741,7 @@ namespace CombatAI
                 case DuelState.Release:
                     if ((!ownInAttack && _duelTimer >= 0.05f) || _duelTimer > 1.5f)
                     {
+                        if (managedGroup) ManagedAttackReset();
                         _duelState = DuelState.Recover;
                         _duelTimer = 0f;
                     }
@@ -2814,6 +2859,9 @@ namespace CombatAI
         {
             if (_nmReturningToLine || !ManagedAttackCommitted(_duelTarget))
                 return;
+            bool managed = ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission);
+            if (managed && (_duelState != DuelState.Approach || ManagedAttackVeto(_duelTarget, true) != null))
+                return;
             // Defense-only test mode: never transition into an attack.
             if (CombatAiState.DefenseOnly)
                 return;
@@ -2891,6 +2939,13 @@ namespace CombatAI
                     return;
                 }
             }
+            if (managed)
+            {
+                if (CombatAiState.GfNofeint && kind == DuelAttackKind.Feint) kind = DuelAttackKind.Normal;
+                _managedAttackStartedAt = _brainClock;
+                _managedAimUntil = 0f;
+                _managedReleaseTarget = null;
+            }
             LogAttackStart(kind);
             NoteAttackStarted(); // tempo budget for self-started attacks
             // Only directions the weapon can actually perform (axes can't thrust).
@@ -2926,13 +2981,15 @@ namespace CombatAI
             switch (kind)
             {
                 case DuelAttackKind.Quick:
-                    _duelHoldSeconds = MathF.Max(0.05f, 0.05f * FightScript.WindowScale);
+                    _duelHoldSeconds = MathF.Max(ManagedGroupTactics.QuickAttackHoldSeconds,
+                        ManagedGroupTactics.QuickAttackHoldSeconds * FightScript.WindowScale);
                     break;
                 case DuelAttackKind.Normal:
-                    _duelHoldSeconds = MathF.Max(0.05f, (0.15f + (float)DuelRng.NextDouble() * 0.25f) * FightScript.WindowScale);
+                    _duelHoldSeconds = MathF.Max(0.05f, ManagedGroupTactics.NormalAttackHold((float)DuelRng.NextDouble()) * FightScript.WindowScale);
                     break;
                 case DuelAttackKind.Held:
-                    _duelHoldSeconds = MathF.Max(0.05f, (0.5f + (float)DuelRng.NextDouble() * 0.7f) * FightScript.WindowScale);
+                    _duelHoldSeconds = MathF.Max(0.05f, ManagedGroupTactics.LongAttackHold((float)DuelRng.NextDouble()) * FightScript.WindowScale);
+                    if (managed) _duelHoldSeconds = MathF.Min(_duelHoldSeconds, 0.68f);
                     break;
                 case DuelAttackKind.Feint:
                     _feintPlanned = true;
@@ -2954,9 +3011,15 @@ namespace CombatAI
                 _gfForceQuick = false;
                 return DuelAttackKind.Quick;
             }
+            if (ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission))
+            {
+                double roll = DuelRng.NextDouble();
+                if (!CombatAiState.GfNofeint && roll < 0.16) return DuelAttackKind.Feint;
+                return roll < 0.34 && roll >= 0.16 ? DuelAttackKind.Held : DuelAttackKind.Normal;
+            }
             // 4w gtnative group: NO feints -- normal/held only (55/45).
             if (GroupNoFeint)
-                return DuelRng.NextDouble() < 0.55 ? DuelAttackKind.Normal : DuelAttackKind.Held;
+                return ManagedGroupTactics.GroupUsesHeldAttack(DuelRng.NextDouble()) ? DuelAttackKind.Held : DuelAttackKind.Normal;
             // Spar defender jab window: the whole point of switching the lock
             // to the attacker is a QUICK hit, not a held windup.
             if (_jabTimer > 0f)
@@ -2985,8 +3048,10 @@ namespace CombatAI
         // they have to respect), quicks only as the rare pattern-break.
         private DuelAttackKind PickAttackKindVsHeld()
         {
+            if (ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission))
+                return CombatAiState.GfNofeint ? DuelAttackKind.Normal : PickAttackKind();
             if (GroupNoFeint)
-                return DuelRng.NextDouble() < 0.55 ? DuelAttackKind.Normal : DuelAttackKind.Held;
+                return ManagedGroupTactics.GroupUsesHeldAttack(DuelRng.NextDouble()) ? DuelAttackKind.Held : DuelAttackKind.Normal;
             double feintShare = 0.40 * _feintRateScale;
             double r = DuelRng.NextDouble();
             if (r < feintShare) return DuelAttackKind.Feint;
@@ -3200,6 +3265,8 @@ namespace CombatAI
         {
             if (!_steerSparDef && !_steerGroup)
                 return null;
+            if (ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission))
+                return null; // Free look is not an attack-direction change.
             if (GroupNoFeint)
                 return null;   // 4w: no feint redirect -- the swing releases on the chosen dir
             float bear = SteerTargetBearingRad();
@@ -3543,7 +3610,8 @@ namespace CombatAI
         // a third in a crowded fight is how a fighter eats a neighbour's swing.
         private const int MaxGroupFeints = 2;
         private bool GroupNoFeint => ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission)
-            || (CombatAiState.GroupFightMode
+            ? CombatAiState.GfNofeint || _feintChain >= 1
+            : (CombatAiState.GroupFightMode
             && CombatAiState.GroupNativeTarget && !Agent.IsMainAgent
             && (CombatAiState.GfNofeint || _feintChain >= MaxGroupFeints));
 
@@ -3561,6 +3629,7 @@ namespace CombatAI
             bool managed = ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission);
             if (_nmReturningToLine || !ManagedAttackCommitted(target))
                 return false;
+            if (managed) return ManagedAttackVeto(target, true) == null;
             if (!GroupGap)
                 return true;
             if (!CombatLive(target))
@@ -3576,8 +3645,7 @@ namespace CombatAI
                     if (!CombatLive(a) || (a.Position.AsVec2 - Agent.Position.AsVec2).Length > lim)
                         continue;
                     Agent.ActionStage st = a.GetCurrentActionStage(1);
-                    if (managed ? st == Agent.ActionStage.AttackRelease && ManagedGuardThreat(a, false, true)
-                        : IsSwingStage(st))
+                    if (IsSwingStage(st))
                     {
                         _gfDefBlocked = true;
                         return false;
@@ -7344,6 +7412,77 @@ namespace CombatAI
             }
         }
 
+        internal DuelMovementTrace MovementInfo { get; set; }
+        private bool _movementInfoDriving;
+        private Vec2 _movementInfoInput;
+
+        internal bool CanRunMovementInfo => !_driveDisabledByAv && CombatLive(Agent)
+            && WieldsMeleeWeapon() && IsEligibleForTestModes();
+
+        private bool RegisterSteerHeading(Vec2 heading)
+        {
+            if (_steerChan == UIntPtr.Zero)
+                NativeSteerOverride.ResolveChannel(Agent, out _steerChan, out _steerCtx);
+            if (_steerChan == UIntPtr.Zero) return false;
+            NativeSteerOverride.Register(_steerChan, _steerCtx, Agent.Index, heading.x, heading.y);
+            _steerRegistered = true;
+            return true;
+        }
+
+        private bool TryDriveMovementInfo()
+        {
+            if (!_movementInfoDriving && (DodgeOwnsBody || Phase != InjectPhase.Idle))
+                return false;
+
+            Agent player = Agent.Mission.MainAgent;
+            if (!CombatLive(player))
+            {
+                MovementInfo.EndReason = "player unavailable";
+                return false;
+            }
+            if (!MovementInfo.Tick(Agent.Mission.CurrentTime, out Vec2 heading, out Vec2 input))
+                return _movementInfoDriving; // Mission tick releases ownership and the last input.
+            if (!RegisterSteerHeading(heading))
+            {
+                MovementInfo.EndReason = "native steer channel unavailable";
+                return false;
+            }
+
+            if (!_movementInfoDriving)
+            {
+                TorsoMoveCleanup();
+                EnterApproach(false);
+                _dodgeTime = 0f;
+                _dodgeBlockOnly = false;
+                _handOffToNative = false;
+                _nativeLocoWindow = false;
+                _freeTargetActive = false;
+            }
+            EnsureTargetAgent(player);
+            _desiredMovementFlag = Agent.MovementControlFlag.None;
+            _movementInfoInput = input;
+            _movementInfoDriving = true;
+            Agent.MovementFlags = Agent.MovementControlFlag.None;
+            Agent.MovementInputVector = input;
+            return true;
+        }
+
+        internal void EndMovementInfo(string reason, bool missionEnding)
+        {
+            DuelMovementTrace capture = MovementInfo;
+            MovementInfo = null;
+            if (_movementInfoDriving)
+            {
+                _movementInfoDriving = false;
+                _movementInfoInput = Vec2.Zero;
+                NativeSteerOverride.Unregister(_steerChan);
+                _steerRegistered = false;
+                if (!missionEnding && !_driveDisabledByAv && CombatLive(Agent))
+                    Agent.MovementInputVector = Vec2.Zero;
+            }
+            capture?.Flush(reason);
+        }
+
         private void DrivePerFrameCore(float dt)
         {
             // NEVER write native agent state on a dying/torn-down agent: during
@@ -7416,6 +7555,9 @@ namespace CombatAI
                 Agent.MovementInputVector = Vec2.Zero;
                 _dodgeSpeedRaised = false;
             }
+
+            if (MovementInfo != null && TryDriveMovementInfo())
+                return;
 
             // FREE TARGET gate (combatai.freetarget): this agent drives with
             // the combat target released and the formation frame owning
@@ -7528,11 +7670,7 @@ namespace CombatAI
                 Vec2 stDir = Vec2.Zero;
                 if (managedScopeSteer)
                 {
-                    // State after the FSM includes the first windup tick;
-                    // native release can still be live as the FSM recovers.
-                    bool attacking = CommitmentActionInFlight
-                        || Agent.GetCurrentActionStage(1) == Agent.ActionStage.AttackRelease;
-                    stDir = ManagedCombatFacing(attacking);
+                    stDir = ManagedCombatFacing();
                 }
                 else if (_steerSparDef)
                 {
@@ -7575,16 +7713,9 @@ namespace CombatAI
                         stDir = _gfLookDir;
                 }
                 if (stDir.LengthSquared > 0.0001f)
-                {
-                    if (_steerChan == UIntPtr.Zero)
-                        NativeSteerOverride.ResolveChannel(Agent, out _steerChan, out _steerCtx);
-                    if (_steerChan != UIntPtr.Zero)
-                    {
-                        NativeSteerOverride.Register(_steerChan, _steerCtx, Agent.Index, stDir.x, stDir.y);
-                        _steerRegistered = true;
-                        steerWrote = true;
-                    }
-                }
+                    steerWrote = RegisterSteerHeading(stDir);
+                if (managedScopeSteer && steerWrote)
+                    LogManagedFacing(stDir);
                 // [SPARSTEER] ~1s bounded line (cap 200): verifies "faces
                 // BETWEEN the two attackers" -- commanded heading, spread,
                 // sticky primary, both threat bearings RELATIVE to the
@@ -7867,15 +7998,7 @@ namespace CombatAI
                 Vec2 f2 = Agent.GetMovementDirection();
                 if (f2.LengthSquared < 0.0001f)
                     f2 = Agent.Frame.rotation.f.AsVec2;
-                float fl = f2.Length;
-                _tmInputVec = Vec2.Zero;
-                if (fl > 0.0001f && g.LengthSquared > 0.0001f)
-                {
-                    f2 = new Vec2(f2.x / fl, f2.y / fl);
-                    _tmInputVec = new Vec2(
-                        g.x * f2.y - g.y * f2.x,      // strafe: dot(g, right)
-                        g.x * f2.x + g.y * f2.y);     // fwd:    dot(g, forward)
-                }
+                _tmInputVec = FromPoint(FootMovement.LocalInput(ToPoint(g), ToPoint(f2)));
                 _lastOp = "MovementInputVector(sparrig)";
                 Agent.MovementInputVector = _tmInputVec;
                 desired &= ~Agent.MovementControlFlag.MoveMask;

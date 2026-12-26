@@ -570,6 +570,47 @@ namespace CombatAI
             return line;
         }
 
+        [CommandLineFunctionality.CommandLineArgumentFunction("movementinfo", "combatai")]
+        public static string MovementInfo(List<string> args)
+        {
+            const string usage = "Usage: combatai.movementinfo on [agentIndex] | off";
+            if (args.Count == 0 || args.Count > 2) return usage;
+            bool stop = args[0].Equals("off", StringComparison.OrdinalIgnoreCase);
+            bool start = args[0].Equals("on", StringComparison.OrdinalIgnoreCase);
+            int? agentIndex = null;
+            if (start && args.Count == 2)
+            {
+                if (!int.TryParse(args[1], out int index) || index < 0) return usage;
+                agentIndex = index;
+            }
+
+            if (!start && (!stop || args.Count != 1)) return usage;
+            CombatAiMissionBehavior behavior = Mission.Current?.GetMissionBehavior<CombatAiMissionBehavior>();
+            if (behavior == null) return "No CombatAI mission is active.";
+            if (start) return behavior.StartMovementInfo(agentIndex);
+            return behavior.StopMovementInfo("console off")
+                ? "Movement info ended; see [MOVEINFO] in combat_ai.log."
+                : "Movement info is already off.";
+        }
+
+        [CommandLineFunctionality.CommandLineArgumentFunction("spaceinfo", "combatai")]
+        public static string SpaceInfo(List<string> args)
+        {
+            if (args.Count != 1 || !int.TryParse(args[0], out int index) || index < 0)
+                return "Usage: combatai.spaceinfo <agentIndex>";
+            Mission mission = Mission.Current;
+            if (mission == null) return "No active mission.";
+            foreach (Agent agent in mission.Agents)
+            {
+                if (agent.Mission != mission || agent.Index != index || !agent.IsActive() || !agent.IsHuman)
+                    continue;
+                var snapshot = new AgentGroundMap();
+                CombatAiLog.Log(snapshot.Describe(agent, mission.CurrentTime));
+                return $"Ground and nearby fighters for #{index} written to [SPACE] in combat_ai.log.";
+            }
+            return $"No active human agent #{index}.";
+        }
+
         [CommandLineFunctionality.CommandLineArgumentFunction("sparbrain", "combatai")]
         public static string SparBrain(List<string> args)
         {

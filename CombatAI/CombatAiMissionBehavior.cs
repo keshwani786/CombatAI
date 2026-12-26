@@ -618,10 +618,92 @@ namespace CombatAI
         private const int MaxIndividualAttachLogLines = 20;
 
         private readonly Dictionary<int, CombatAiOverrideComponent> _components = new Dictionary<int, CombatAiOverrideComponent>();
+        private CombatAiOverrideComponent _movementInfoDriver;
+
+        private static bool IsFootDuel => CombatAiState.OverrideEnabled && CombatAiState.DuelMode
+            && !CombatAiState.SparMode && !CombatAiState.GroupFightMode
+            && !CombatAiState.DuoAttackMode && !CombatAiState.CavDuelMode
+            && !CombatAiState.FaceFrameMode && !CombatAiState.LookTestMode && !CombatAiState.LookOnlyMode
+            && !CombatAiState.HoldSpinMode && !CombatAiState.LockThrashMode
+            && !CombatAiState.TargetHookTest;
+
+        internal string StartMovementInfo(int? agentIndex)
+        {
+            Agent player = Mission.MainAgent;
+            if (!IsFootDuel || player == null || !player.IsActive() || player.HasMount)
+                return "Movement info requires an active foot duel with other facing tests off.";
+            if (!CombatAiState.NativeSteer || !NativeSteerOverride.EnsureArmed())
+                return "Movement info requires working native steer (combatai.steer on).";
+
+            CombatAiOverrideComponent driver = null;
+            float bestDistance = float.MaxValue;
+            foreach (Agent agent in Mission.Agents)
+            {
+                if (agent == null || agent == player || !agent.IsActive() || !agent.IsHuman
+                    || !agent.IsAIControlled || agent.HasMount
+                    || !_components.TryGetValue(agent.Index, out CombatAiOverrideComponent component)
+                    || !component.CanRunMovementInfo)
+                    continue;
+                if (agentIndex.HasValue ? agent.Index != agentIndex.Value
+                    : !agent.IsEnemyOf(player) && agent.ImmediateEnemy != player)
+                    continue;
+
+                float distance = agent.Position.DistanceSquared(player.Position);
+                if (distance < bestDistance)
+                {
+                    driver = component;
+                    bestDistance = distance;
+                }
+            }
+            if (driver == null)
+                return "No matching active AI foot fighter to trace.";
+
+            StopMovementInfo("restarted");
+            Agent subject = driver.TrackedAgent;
+            driver.MovementInfo = new DuelMovementTrace(subject, Mission.CurrentTime);
+            _movementInfoDriver = driver;
+            return $"Running automatic turns and steps for #{subject.Index} ({subject.Name}). Stay clear and don't attack. " +
+                "Duel resumes after the test; see [MOVEINFO] in combat_ai.log.";
+        }
+
+        internal bool StopMovementInfo(string reason, bool missionEnding = false)
+        {
+            CombatAiOverrideComponent driver = _movementInfoDriver;
+            if (driver == null) return false;
+            _movementInfoDriver = null;
+            driver.EndMovementInfo(reason, missionEnding);
+            return true;
+        }
+
+        private void ValidateMovementInfo()
+        {
+            if (_movementInfoDriver == null) return;
+            Agent subject = _movementInfoDriver.TrackedAgent;
+            Agent player = Mission.MainAgent;
+            if (!IsFootDuel || player == null || !player.IsActive() || player.Health <= 0f || player.HasMount
+                || subject.Mission != Mission || !subject.IsActive() || subject.Health <= 0f || subject.HasMount)
+                StopMovementInfo("duel or fighter ended");
+            else if (!CombatAiState.NativeSteer || !NativeSteerOverride.Armed)
+                StopMovementInfo("native steer unavailable");
+            else if (Mission.CurrentTime - _movementInfoDriver.MovementInfo.RequestedAt >= 20f)
+                StopMovementInfo("test timed out");
+        }
 
         internal bool CanTakeTemporaryAttack(Agent actor, Agent target)
             => actor != null && _components.TryGetValue(actor.Index, out CombatAiOverrideComponent component)
                 && component.CanTakeTemporaryAttack(target);
+
+        internal float ReleaseExposure(Agent actor, Agent target, float reach)
+            => _components.TryGetValue(actor.Index, out CombatAiOverrideComponent component)
+                ? component.ReleaseExposure(target, reach) : 0f;
+
+        internal bool RepositioningUnderPressure(Agent actor)
+            => _components.TryGetValue(actor.Index, out CombatAiOverrideComponent component)
+                && component.RepositioningUnderPressure;
+
+        internal bool IsBaited(Agent actor)
+            => actor != null && _components.TryGetValue(actor.Index, out CombatAiOverrideComponent component)
+                && component.Baited;
 
         internal bool HasCommittedAction(Agent actor)
             => actor != null && _components.TryGetValue(actor.Index, out CombatAiOverrideComponent component)
@@ -810,10 +892,13 @@ namespace CombatAI
             // Controller writes EVERY FRAME for the player, so we drive our
             // desired flag into it here, every frame, on the main thread.
             _managedChargeTargets.ReleaseOutOfScope(Mission);
+            ValidateMovementInfo();
             foreach (KeyValuePair<int, CombatAiOverrideComponent> kv in _components)
             {
                 kv.Value.DrivePerFrame(dt);
             }
+            string movementInfoEnd = _movementInfoDriver?.MovementInfo.EndReason;
+            if (movementInfoEnd != null) StopMovementInfo(movementInfoEnd);
             _managedChargeTargets.Tick(Mission);
 
             if (CombatAiState.GodMode)
@@ -943,6 +1028,7 @@ namespace CombatAI
 
         public override void OnRemoveBehavior()
         {
+            StopMovementInfo("mission ended", missionEnding: true);
             ReleaseSwingLock();
             NativeTargetGuard.ClearWatch();   // released-agent watchdog dies with the mission
             NativeSteerOverride.ClearRegistry();   // steer channel keys die with the mission

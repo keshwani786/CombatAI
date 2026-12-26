@@ -1,0 +1,103 @@
+using System;
+using System.Numerics;
+
+namespace BattleBoard
+{
+    internal static class ExchangeChecks
+    {
+        public static int Run()
+        {
+            var world = new World();
+            var a = new Fighter(1, 1, 10f, 10f);
+            var b = new Fighter(2, 2, 11.35f, 10f) { IsPlayer = true };
+            world.Agents.Add(a);
+            world.Agents.Add(b);
+            a.Committed = b.Id;
+
+            a.PriorityMove = true;
+            Exchange.Tick(world);
+            Check(a.Combat.Phase == Exchange.Stage.Approach, "attack interrupted a priority step");
+            a.PriorityMove = false;
+            Exchange.Tick(world);
+            Check(a.Combat.Phase == Exchange.Stage.Ready && !a.Combat.PlantsFeet, "ready attack planted the fighter");
+            world.Now = 0.11f;
+            Exchange.Tick(world);
+            Check(a.Combat.Phase == Exchange.Stage.Hold && a.Combat.Releases == 0, "ready was not held before release");
+            a.Face = new Vector2(0.866f, 0.5f);
+            a.Combat.WillFeint = false;
+            world.Now = a.Combat.ReleaseAt + 0.01f;
+            Exchange.Tick(world);
+            Check(a.Combat.Phase == Exchange.Stage.Aim && a.Combat.Releases == 0, "attack released before aligning");
+            a.Face = Vector2.UnitX;
+            world.Now += 0.05f;
+            Exchange.Tick(world);
+            Check(a.Combat.Phase == Exchange.Stage.Release && a.Combat.Releases == 1, "held attack did not release");
+            world.Now = a.Combat.Until + 0.01f;
+            Exchange.Tick(world);
+            Check(a.Combat.Phase == Exchange.Stage.Recover && !a.Combat.PlantsFeet, "release did not open a recovery interval");
+            world.Now = a.Combat.Until + 0.01f;
+            Exchange.Tick(world);
+            Exchange.Tick(world);
+            Check(a.Combat.Phase == Exchange.Stage.Approach && a.Combat.Attempts == 1,
+                "recovery did not reserve time before the next attack");
+
+            var c = new Fighter(3, 2, 11f, 10.6f);
+            world.Agents.Add(c);
+            world.Now = 2f;
+            a.Combat.Phase = Exchange.Stage.Hold;
+            a.Combat.AttackTarget = b.Id;
+            a.Combat.Until = 2.8f;
+            a.Combat.ReadySince = world.Now;
+            c.Committed = a.Id;
+            c.Face = Vector2.Normalize(a.Pos - c.Pos);
+            c.Combat.Phase = Exchange.Stage.Release;
+            c.Combat.AttackTarget = a.Id;
+            c.Combat.Until = 2.2f;
+            Exchange.Tick(world);
+            Check(a.Combat.Phase == Exchange.Stage.Block && a.Combat.GuardAgainst == c.Id && a.Committed == b.Id,
+                "a visible side release did not interrupt the hold without a retarget");
+            Exchange.Tick(world);
+            Check(a.Combat.Blocks == 1 && a.Face == Vector2.UnitX, "the same release started another block or snapped facing");
+
+            world.Now = 3f;
+            a.Combat.Phase = Exchange.Stage.Approach;
+            a.Combat.NextAttackAt = 4f;
+            c.Pos = new Vector2(8.8f, 10f);
+            c.Face = Vector2.UnitX;
+            c.Combat.Phase = Exchange.Stage.Release;
+            c.Combat.Until = 3.2f;
+            a.Combat.Phase = Exchange.Stage.Hold;
+            a.Combat.ReadySince = world.Now;
+            a.Combat.Until = 3.1f;
+            Exchange.Tick(world);
+            Check(a.Combat.Phase == Exchange.Stage.Recover && a.Combat.Blocks == 1 && a.Committed == b.Id,
+                "rear threat did not cancel the hold safely without an invisible block or retarget");
+
+            world.Now = 5f;
+            c.Alive = false;
+            Exchange.Tick(world);
+            Check(a.Combat.IsReady, "the fighter did not try again after the cooldown");
+            b.Pos += new Vector2(1f, 0f);
+            world.Now = a.Combat.Until + 0.01f;
+            Exchange.Tick(world);
+            Check(a.Combat.Phase == Exchange.Stage.Recover && a.Combat.Releases == 1, "the attack released after its target left range");
+
+            world.Now = 8f;
+            b.Pos = new Vector2(11.35f, 10f);
+            a.Combat.Phase = Exchange.Stage.Hold;
+            a.Combat.ReadySince = 7.8f;
+            a.Combat.Until = world.Now;
+            a.Combat.WillFeint = true;
+            Exchange.Tick(world);
+            Check(a.Combat.Phase == Exchange.Stage.Feint && !a.Combat.PlantsFeet && a.Combat.Releases == 1,
+                "the fake planted the fighter or released a strike");
+            Console.WriteLine("Exchange checks passed: movement priority, release alignment, recovery lull, side block, rear cancel, range recheck, feint.");
+            return 0;
+        }
+
+        private static void Check(bool valid, string message)
+        {
+            if (!valid) throw new InvalidOperationException(message);
+        }
+    }
+}

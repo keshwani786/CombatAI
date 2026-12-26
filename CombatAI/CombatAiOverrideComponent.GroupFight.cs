@@ -20,6 +20,12 @@ namespace CombatAI
         private const int MaxGthreatLogs = 400, MaxGviewLogs = 100, MaxGfightLogs = 60;
         private bool _gfReturning, _gfHomeSet;
         private Vec2 _gfHome;
+        private AgentGroundMap _groundMap;
+        private bool _localGroundActive;
+        private float _localGoalDistance;
+        private SpatialFootwork _spatialFootwork;
+        private PressureFootwork _pressureFootwork;
+        private PressureFootwork.Plan _pressurePlan;
         private Agent _gfPair;                       // pair fight: the ACTIVE target (anchor unless switched)
         private float _gfInViewSum;
         private int _gfInViewN;
@@ -38,8 +44,11 @@ namespace CombatAI
         private Agent.MovementControlFlag ComputeGroupFreeFightFlag(float dt)
         {
             _brainClock += dt;
+            _localGroundActive = false;
             _nmReturningToLine = false;
             _nmFacingDir = _managedGuardFacing = Vec2.Zero;
+            _managedGuardSource = null;
+            _pressurePlan = default;
             Mission m = Agent.Mission;
             if (m == null) return Agent.MovementControlFlag.None;
             // Steered pair fight (user spec): permanent counterpart lock +
@@ -174,9 +183,6 @@ namespace CombatAI
             _feintRateScale = 1f;
             // gtnative: native keeps its own auto-selection on (its pick feeds
             // the weighted pick); anchor mode disables it (the lock is ours).
-            if (!CombatAiState.GroupNativeTarget)
-                SetAutoTargeting(false);
-
             // ---------- the active target: weighted pick + threat look ----------
             // gtnative (4r): WE own the lock -- GroupPickWeighted scores the
             // native pick against the close-threat set (proximity /
@@ -203,26 +209,35 @@ namespace CombatAI
             // the managed commit (nativePick) and must not demand targets or
             // re-enable native auto-select.
             bool managedOwnsTargets = ManagedChargeTargeting.ManagedScope(Agent.Mission);
+            if (!managedOwnsTargets && !CombatAiState.GroupNativeTarget)
+                SetAutoTargeting(false);
+            _localGroundActive = managedOwnsTargets && CombatAiState.ManagedNativeMarch;
+            _localGoalDistance = FootMovement.GroundProbeRange;
+            if (_localGroundActive)
+            {
+                if (_groundMap == null) _groundMap = new AgentGroundMap();
+                _groundMap.Update(Agent, _brainClock);
+            }
+            _managedPriorityMove = false;
             bool hookTarget = !managedOwnsTargets && CombatAiState.GroupNativeTarget && CombatAiState.GfTargetHook
                 && NativeTargetScoring.EnsureArmed();
             bool wasHook = _gfHookMode;
             _gfHookMode = false;
             if (CombatAiState.GroupNativeTarget || managedOwnsTargets)
                 GroupThreatScan(m);
-            if (CombatAiState.GroupNativeTarget)
+            if (managedOwnsTargets)
+            {
+                // The native slot can differ; snapshot the managed matchup once
+                // for footwork and steering, leaving the engine slot alone.
+                ManagedChargeTargeting.TryGetMatrixTarget(Agent, out Agent committed);
+                if (CombatAiState.GroupNativeTarget) GfTargetTick(m, committed, hookMode: false);
+                _gfPair = committed;
+            }
+            else if (CombatAiState.GroupNativeTarget)
             {
                 Agent nativePick = null;
-                // FULL-BYPASS: in managed scope the "pick" is the MATRIX
-                // assignment, never the native bank. Attack/defense/facing/
-                // movement all follow _gfPair downstream, so this one source
-                // switch carries the whole behavior.
-                if (managedOwnsTargets)
-                    ManagedChargeTargeting.TryGetMatrixTarget(Agent, out nativePick);
-                else
-                {
-                    try { nativePick = Agent.GetTargetAgent(); }
-                    catch { }
-                }
+                try { nativePick = Agent.GetTargetAgent(); }
+                catch { }
                 Agent fsmPick = GfTargetTick(m, nativePick, hookTarget);   // what the FSM wants
                 if (hookTarget)
                 {
@@ -336,37 +351,12 @@ namespace CombatAI
                 {
                     if (wasHook)
                         SetAutoTargeting(false);   // back to the managed-lock model
-                    // Managed mode: the pair is ALWAYS the managed commit (the
-                    // engine target the planner wrote) -- including for an active
-                    // defender layer. GfTargetTick still runs and maintains the
-                    // combat-layer state (attacker count, defender detection,
-                    // layer reason), but its defender pick must not reach
-                    // EnsureTargetAgent: that write fought the managed publisher
-                    // every frame whenever the defender pick differed from the
-                    // planner's assignment (dfd9b91's managed branch sits under
-                    // `if (hookTarget)`, which is false whenever managed mode
-                    // owns targets, so the pair drive fell through to here).
-                    _gfPair = managedOwnsTargets
-                        ? (CombatLive(nativePick) ? nativePick : null)
-                        : fsmPick;
+                    _gfPair = fsmPick;
                 }
             }
             else
             {
-                // combatai.gtnative off while managed Charge runs: the legacy
-                // anchor pick must not reach EnsureTargetAgent either -- the
-                // pair stays the managed commit, or the drive would fight the
-                // publisher's writes every frame.
-                Agent legacyPick = GroupPickTarget(m);
-                if (managedOwnsTargets)
-                {
-                    // FULL-BYPASS: the pair is the matrix assignment, not the bank.
-                    Agent commit = null;
-                    ManagedChargeTargeting.TryGetMatrixTarget(Agent, out commit);
-                    _gfPair = CombatLive(commit) ? commit : null;
-                }
-                else
-                    _gfPair = legacyPick;
+                _gfPair = GroupPickTarget(m);
             }
             MaybeDemandSwitch(m, ManagedChargeTargeting.ManagedScope(m));
             TrackPlayerSpam(m);
@@ -379,10 +369,17 @@ namespace CombatAI
                 _gfDemandSet = false;
                 _gfDemandHold = null;
             }
-            GroupComputeLook(m, dt);
+            if (managedOwnsTargets)
+            {
+                _gfLookValid = _gfLookInit = false;
+                ReadManagedAttention(m.MainAgent);
+            }
+            else
+                GroupComputeLook(m, dt);
             // Mid-chain commits keep their target so the FSM can finish the
             // swing; a dead target always re-resolves.
-            if (_duelState == DuelState.Approach || !CombatLive(_forcedDuelTarget))
+            if (_duelState == DuelState.Approach || !CombatLive(_forcedDuelTarget)
+                || (managedOwnsTargets && !CommitmentActionInFlight))
                 _forcedDuelTarget = _gfPair;
             _duelTarget = _forcedDuelTarget;   // steer heading reads this before the FSM does
             // Permanent lock -- asserted EVERY tick, and never a null write
@@ -754,10 +751,36 @@ namespace CombatAI
                 // the a069e7f march, nothing else. FULL-BYPASS managed scope
                 // uses the shared frontline goals with the same avoidance tail.
                 _gfTranslating = false;
-                _rigGoal = managedOwnsTargets && CombatAiState.ManagedNativeMarch
-                    ? (CombatLive(_gfPair) ? NativeMarchGoal(pd, reach, _gfPair) : NativeRegroupGoal())
-                    : PairMarchGoal(toP, pd, reach);
-                GroupSurroundings(_gfPair, false);
+                if (!_localGroundActive || ManagedReleaseFacing || DodgeOwnsBody || !TryPressureFootwork(reach))
+                    _rigGoal = managedOwnsTargets && CombatAiState.ManagedNativeMarch
+                        ? (CombatLive(_gfPair) ? NativeMarchGoal(pd, reach, _gfPair) : ManagedUncommittedGoal())
+                        : PairMarchGoal(toP, pd, reach);
+                GroupSurroundings(_gfPair, false, allowRingEscape: !_localGroundActive);
+            }
+            if (_localGroundActive)
+            {
+                bool spatial = _pressurePlan.Look.Length > 0.01f;
+                if (!spatial && !ManagedReleaseFacing && !DodgeOwnsBody)
+                    spatial = ApplySpatialFootwork(reach);
+                if (_rigGoal.LengthSquared > 0.0001f)
+                {
+                    var map = _groundMap.Local;
+                    var step = ToPoint(FlatUnit(_rigGoal)) * Math.Min(0.7f, _localGoalDistance);
+                    bool hasTarget = CombatLive(_gfPair), hasThreat = CombatLive(_managedPressure);
+                    if (!spatial && !SpatialFootwork.CanTakeStep(map, step,
+                        hasTarget ? ToPoint(_gfPair.Position.AsVec2) : default, hasTarget,
+                        hasThreat ? ToPoint(_managedPressure.Position.AsVec2) : default, hasThreat,
+                        reach, hasTarget ? _gfPair.Index : -1, urgent: _managedPressureUrgent))
+                        _rigGoal = Vec2.Zero;
+                    if (_rigGoal.LengthSquared > 0.0001f)
+                    {
+                        float ground = _groundMap.GroundFree(Agent, FlatUnit(_rigGoal), _brainClock);
+                        Vec2 velocity = Agent.GetRealGlobalVelocity().AsVec2;
+                        _rigGoal = FromPoint(FootMovement.LimitStep(ToPoint(_rigGoal), _localGoalDistance, ground, ToPoint(velocity)));
+                    }
+                }
+                if (_rigGoal.LengthSquared < 0.0001f)
+                    _managedPriorityMove = _nmReturningToLine = _pairWantsMove = false;
             }
             for (int i = 0; i < _gfLookScan.Count; i++)
                 GfNoteReadyStage(_gfLookScan[i].e);   // 4z held-attack classifier feed
@@ -771,22 +794,46 @@ namespace CombatAI
                 if (_gfThreatNear && CombatLive(_gfPair) && pd <= 1.5f * reach
                     && AlliesLockedOn(m, _gfPair) >= 1)
                     _gsumGreedy2v1++;
-                GTnLog(nativePickSeen: _gfPair != null && _gfLookValid);
+                GTnLog(managedOwnsTargets);
             }
 
             GPairLog();
 
             // The group wrapper owns the clock. A fallback target is for defense
             // only: all new attack entries require the published commitment.
-            Agent.MovementControlFlag fsm = ComputeDuelFlag(dt, advanceClock: false);
+            Agent.MovementControlFlag fsm = managedOwnsTargets ? ComputeManagedExchange(dt)
+                : ComputeDuelFlag(dt, advanceClock: false);
             if (managedOwnsTargets)
             {
-                if (!CommitmentActionInFlight || !ManagedAttackCommitted(_duelTarget))
+                // A failed cancel may need to keep the existing ready input
+                // for this frame; dropping it here would release the swing.
+                if (!CommitmentActionInFlight)
                     fsm &= ~Agent.MovementControlFlag.AttackMask;
-                if ((fsm & (Agent.MovementControlFlag.DefendMask | Agent.MovementControlFlag.DefendBlock)) != 0
+                if (ManagedReleaseFacing)
+                {
+                    _rigGoal = Vec2.Zero;
+                    _pairWantsMove = false;
+                }
+                bool guarding = (fsm & (Agent.MovementControlFlag.DefendMask | Agent.MovementControlFlag.DefendBlock)) != 0;
+                if (guarding
                     && _managedGuardFacing.LengthSquared < 0.0001f && CombatLive(_duelTarget)
                     && ManagedGuardThreat(_duelTarget, false, _duelTarget.GetCurrentActionStage(1) == Agent.ActionStage.AttackRelease))
-                    _managedGuardFacing = FlatUnit(_duelTarget.Position.AsVec2 - Agent.Position.AsVec2);
+                    SetManagedGuardFacing(_duelTarget);
+                if (_localGroundActive && _rigGoal.LengthSquared > 0.0001f && _managedGuardFacing.LengthSquared > 0.0001f)
+                {
+                    bool hasTarget = CombatLive(_gfPair);
+                    bool hasGuard = CombatLive(_managedGuardSource);
+                    var step = ToPoint(FlatUnit(_rigGoal)) * Math.Min(0.7f, _localGoalDistance);
+                    if (!_groundMap.Local.KeepsRearCovered(step,
+                        hasTarget ? ToPoint(_gfPair.Position.AsVec2) : default, hasTarget,
+                        hasTarget ? _gfPair.Index : -1,
+                        hasGuard ? ToPoint(_managedGuardSource.Position.AsVec2) : default, hasGuard,
+                        ToPoint(_managedGuardFacing), reach))
+                    {
+                        _rigGoal = Vec2.Zero;
+                        _pairWantsMove = _managedPriorityMove = false;
+                    }
+                }
             }
             // The duel dodge owns the body: flags-only, no locomotion input
             // fighting the sidestep. The group input channel kept pushing
@@ -811,6 +858,71 @@ namespace CombatAI
             return fsm & ~Agent.MovementControlFlag.MoveMask;   // all locomotion is input-channel (_rigGoal)
         }
 
+        private bool TryPressureFootwork(float reach)
+        {
+            Agent opponent = CombatLive(_gfPair) ? _gfPair : _gfNearest;
+            if (!CombatLive(opponent) || opponent == _managedPressure || !CombatLive(_managedPressure))
+            {
+                _pressureFootwork = default;
+                return false;
+            }
+            var target = ToPoint(opponent.Position.AsVec2);
+            if (!_pressureFootwork.Choose(_groundMap.Local, _brainClock, opponent.Index, target,
+                ToPoint(opponent.GetCurrentVelocity()), _pressureContact, reach, SpatialRouteFree, out _pressurePlan))
+                return false;
+            _spatialFootwork = default;
+            _localGoalDistance = _pressurePlan.Step.Length;
+            _pairWantsMove = _managedPriorityMove = _localGoalDistance > 0.08f;
+            _rigGoal = _pairWantsMove ? FromPoint(_pressurePlan.Step / _localGoalDistance) * 0.84f : Vec2.Zero;
+            NmNoteLog(_pairWantsMove ? "pressure-exit" : "pressure-cover", (target - _groundMap.Local.Position).Length,
+                _localGoalDistance, _pairWantsMove ? 0.84f : 0f);
+            return true;
+        }
+
+        private bool ApplySpatialFootwork(float reach)
+        {
+            if (!CombatLive(_gfPair))
+            {
+                _spatialFootwork = default;
+                return false;
+            }
+
+            bool hasLine = ManagedChargeTargeting.TryGetGroupOrder(Agent, out var order) && order.Station.Active;
+            var map = _groundMap.Local;
+            var target = ToPoint(_gfPair.Position.AsVec2);
+            var threat = map.Position;
+            int threatId = -1;
+            if (CombatLive(_managedPressure))
+            {
+                threat = ToPoint(_managedPressure.Position.AsVec2);
+                threatId = _managedPressure.Index;
+            }
+            else if (hasLine && order.Station.Mode == ManagedBattleLine.Mode.Exposed)
+                threat = order.Station.Threat;
+
+            var formation = ToPoint(FlatUnit(_rigGoal)) * _localGoalDistance;
+            if (!_spatialFootwork.Choose(map, _brainClock, _gfPair.Index, threatId, target, threat,
+                hasLine ? order.Station.Slot : default, hasLine, reach, formation, SpatialRouteFree, out var step,
+                rearPressure: _managedRearPressure, urgent: _managedPressureUrgent))
+                return false;
+
+            _localGoalDistance = step.Length;
+            _pairWantsMove = _managedPriorityMove = _localGoalDistance > 0.08f;
+            _rigGoal = _pairWantsMove ? FromPoint(step / _localGoalDistance) * 0.72f : Vec2.Zero;
+            NmNoteLog(_pairWantsMove ? "spatial-exit" : "spatial-hold", (target - map.Position).Length,
+                _localGoalDistance, _pairWantsMove ? 0.72f : 0f);
+            return true;
+        }
+
+        private bool SpatialRouteFree(ManagedGroupTactics.Point step)
+        {
+            var map = _groundMap.Local;
+            Vec2 unit = FromPoint(step.Unit);
+            return !_clear.Watch.IsBlocked(unit, _brainClock)
+                && _groundMap.GroundFree(Agent, unit, _brainClock) >= step.Length + 0.08f
+                && ManagedChargeTargeting.CanCrossGroupSpace(Agent, map.Position, step);
+        }
+
         private bool ManagedAttackCommitted(Agent target)
             => !ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission)
                 || (ManagedChargeTargeting.TryGetMatrixTarget(Agent, out Agent committed)
@@ -819,12 +931,188 @@ namespace CombatAI
         internal bool CommitmentActionInFlight => _duelState == DuelState.Windup
             || _duelState == DuelState.Release || _duelState == DuelState.FeintCancel || _duelState == DuelState.FeintReady;
 
+        internal bool RepositioningUnderPressure => _pressurePlan.Step.Length > 0.08f && _pairWantsMove;
+
+        private Agent _managedPressure;
+        private GroupPressureContact _pressureContact;
+        private bool _managedDangerousRelease, _managedPressureUrgent, _managedRearPressure, _managedPriorityMove;
+        private float _managedAttackStartedAt, _managedAttackAfter, _managedAimUntil;
+        private Agent _managedReleaseTarget;
+        private int _managedExchangeLogs;
+        private float _managedExchangeLogAt = -99f;
+        private bool ManagedReleaseFacing => _duelState == DuelState.Release
+            || Agent.GetCurrentActionStage(1) == Agent.ActionStage.AttackRelease;
+
+        private void ReadManagedAttention(Agent player)
+        {
+            Agent previous = _managedPressure;
+            _managedPressure = null;
+            _pressureContact = default;
+            _managedDangerousRelease = _managedPressureUrgent = _managedRearPressure = false;
+            Vec3 at = Agent.Position;
+            Vec2 pos = at.AsVec2;
+            Vec2 view = FlatUnit(ViewFacingOf(Agent));
+            Agent opponent = CombatLive(_gfPair) ? _gfPair : _gfNearest;
+            bool hasTarget = CombatLive(opponent);
+            Vec2 aim = hasTarget ? FlatUnit(opponent.Position.AsVec2 - pos) : Vec2.Zero;
+            float reach = MeleeReach();
+            float best = float.NegativeInfinity;
+            void Consider(Agent enemy)
+            {
+                if (!CombatLive(enemy)) return;
+                Vec3 enemyAt = enemy.Position;
+                if (MathF.Abs(enemyAt.z - at.z) > LocalFootMap.FloorTolerance) return;
+                Vec2 offset = enemyAt.AsVec2 - pos;
+                float distance = offset.Length;
+                if (distance <= 0.01f || distance > LocalFootMap.NearbyRange) return;
+                Vec2 bearing = offset / distance;
+                Vec2 enemyLook = FlatUnit(ViewFacingOf(enemy));
+                float enemyDot = Vec2.DotProduct(enemyLook, -bearing);
+                bool known = ManagedChargeTargeting.TryGetGroupIntent(enemy, out Agent intent);
+                bool aimed = intent == Agent || enemy.IsMainAgent && enemyDot >= 0.75f;
+                Agent.ActionStage stage = enemy.GetCurrentActionStage(1);
+                bool releasing = stage == Agent.ActionStage.AttackRelease;
+                bool ready = stage == Agent.ActionStage.AttackReady || stage == Agent.ActionStage.AttackQuickReady;
+                float targetDot = hasTarget ? Vec2.DotProduct(aim, bearing) : 0f;
+                var contact = GroupPressureContact.Read(enemy.Index, ToPoint(offset), ToPoint(enemyAt.AsVec2),
+                    ToPoint(enemy.GetCurrentVelocity()), ToPoint(enemyLook), ToPoint(view), targetDot, reach,
+                    MeleeReachOf(enemy), aimed, !known || aimed || enemy.IsMainAgent, ready, releasing, enemy.IsMainAgent);
+                _managedDangerousRelease |= contact.Releasing;
+                if (enemy == opponent && (CombatLive(_gfPair) || !contact.Releasing)) return;
+                float score = contact.Score;
+                if (enemy == previous) score += 0.15f;
+                if (score <= best) return;
+                _managedPressure = enemy;
+                _pressureContact = contact;
+                _managedPressureUrgent = contact.Releasing;
+                _managedRearPressure = targetDot < -0.25f && (contact.Imminent || contact.Approaching);
+                best = score;
+            }
+            // The player can cut across the rear between threat-list updates.
+            if (CombatLive(player) && Agent.IsEnemyOf(player)) Consider(player);
+            foreach (var entry in _gfLookScan)
+                if (entry.e != player) Consider(entry.e);
+        }
+
+        private Vec2 ManagedPressureOffset()
+            => CombatLive(_managedPressure) ? _managedPressure.Position.AsVec2 - Agent.Position.AsVec2 : Vec2.Zero;
+
+        private void SetManagedGuardFacing(Agent source)
+        {
+            _managedGuardSource = source;
+            _managedGuardFacing = FlatUnit(source.Position.AsVec2 - Agent.Position.AsVec2);
+        }
+
+        private string ManagedAttackVeto(Agent target, bool starting)
+        {
+            if (!CombatLive(target) || !ManagedAttackCommitted(target)) return "matchup";
+            Vec2 to = target.Position.AsVec2 - Agent.Position.AsVec2;
+            float distance = to.Length;
+            float reach = MeleeReach();
+            if (distance <= 0.01f || distance > reach * (starting ? 1f : 1.05f)) return "reach";
+            if (_nmReturningToLine || _managedPriorityMove) return "position";
+            Vec2 view = FlatUnit(ViewFacingOf(Agent));
+            bool inViewCheck = _pressureContact.Distance <= 2f * reach
+                || (_pressureContact.Approaching && _pressureContact.Arrival <= 0.60f);
+            if (!ManagedGroupTactics.GroupViewSafe(ToPoint(view), ToPoint(to),
+                inViewCheck ? ToPoint(ManagedPressureOffset()) : default))
+                return "threat-view";
+            if (ReleaseExposure(target, reach) > 0.24f) return "exposed-release";
+            if (starting && (_managedDangerousRelease || _brainClock < _managedAttackAfter)) return "defend-or-reset";
+            if (starting && Vec2.DotProduct(view, to / distance) < 0.5f) return "turn";
+            return null;
+        }
+
+        internal float ReleaseExposure(Agent target, float reach)
+            => _localGroundActive && CombatLive(target)
+                ? _groundMap.Local.ReleaseExposure(ToPoint(Agent.Position.AsVec2), target.Index,
+                    ToPoint(target.Position.AsVec2), reach) : 0f;
+
+        private void ManagedAttackReset()
+        {
+            _managedAimUntil = 0f;
+            _managedAttackAfter = _brainClock + ManagedGroupTactics.GroupResetSeconds(Agent.Index);
+        }
+
+        private bool CancelManagedReady(string reason)
+        {
+            if (!ManagedChargeTargeting.TryCancelUnreleasedAttack(Agent))
+                return false;
+            ManagedAttackReset();
+            _managedReleaseTarget = null;
+            EnterApproach(false);
+            if (_managedExchangeLogs < 45 && _brainClock - _managedExchangeLogAt >= 0.6f)
+            {
+                _managedExchangeLogAt = _brainClock;
+                _managedExchangeLogs++;
+                CombatAiLog.Log($"[GLULL] #{Agent.Index} cancel={reason} threat=#{_managedPressure?.Index ?? -1}");
+            }
+            return true;
+        }
+
+        private Agent.MovementControlFlag ComputeManagedExchange(float dt)
+        {
+            Agent.ActionStage own = Agent.GetCurrentActionStage(1);
+            bool aligning = _managedAimUntil > 0f;
+            if (aligning && own == Agent.ActionStage.AttackRelease)
+            {
+                ManagedAttackReset();
+                aligning = false;
+            }
+            if (CommitmentActionInFlight && (_duelState != DuelState.Release || aligning)
+                && own != Agent.ActionStage.AttackRelease)
+            {
+                // Normal spar-style guards still interrupt a ready. An unsafe
+                // position or lost matchup cancels it without letting go into a swing.
+                string veto = ManagedAttackVeto(_forcedDuelTarget, false);
+                if (aligning && _managedDangerousRelease) veto ??= "incoming-release";
+                if (_brainClock - _managedAttackStartedAt > ManagedGroupTactics.GroupReadyLimit) veto ??= "ready-limit";
+                if (aligning && _brainClock >= _managedAimUntil) veto ??= "aim-timeout";
+                if (veto != null)
+                {
+                    if (!CancelManagedReady(veto)) return _attackDir;
+                    aligning = false;
+                    _forcedDuelTarget = _gfPair;
+                }
+            }
+
+            if (!aligning)
+            {
+                DuelState previous = _duelState;
+                Agent.MovementControlFlag flags = ComputeDuelFlag(dt, advanceClock: false);
+                bool wasReady = previous == DuelState.Windup || previous == DuelState.FeintCancel || previous == DuelState.FeintReady;
+                if (_duelState != DuelState.Release || !wasReady)
+                {
+                    if (wasReady && (flags & Agent.MovementControlFlag.AttackMask) == 0)
+                    {
+                        if (own != Agent.ActionStage.AttackRelease)
+                            ManagedChargeTargeting.TryCancelUnreleasedAttack(Agent);
+                        if (_duelState != DuelState.Recover) EnterApproach(false);
+                        ManagedAttackReset();
+                    }
+                    return flags;
+                }
+                _managedReleaseTarget = _duelTarget;
+                _managedAimUntil = _brainClock + ManagedGroupTactics.GroupReleaseAimSeconds;
+                if (_managedDangerousRelease && own != Agent.ActionStage.AttackRelease)
+                    return CancelManagedReady("incoming-release") ? Agent.MovementControlFlag.None : _attackDir;
+            }
+
+            Vec2 aim = CombatLive(_managedReleaseTarget)
+                ? FlatUnit(_managedReleaseTarget.Position.AsVec2 - Agent.Position.AsVec2) : Vec2.Zero;
+            if (Vec2.DotProduct(FlatUnit(ViewFacingOf(Agent)), aim) < ManagedGroupTactics.GroupReleaseAimDot)
+                return _attackDir;
+            ManagedAttackReset();
+            return Agent.MovementControlFlag.None;
+        }
+
         internal bool CanTakeTemporaryAttack(Agent target)
         {
             if (_nmReturningToLine || !CombatLive(target) || _duelState != DuelState.Approach
                 || _defCommitState != 0 || _dodgeTime > 0f || DodgeOwnsBody
                 || _duelTimer < ThinkDelayVs(target) || _brainClock < _nextInitiateAt
-                || _brainClock < _watchUntil || !MayInitiate(target, false, requireCommitment: false))
+                || _brainClock < _watchUntil || _brainClock < _managedAttackAfter || _managedPriorityMove
+                || _managedDangerousRelease || !MayInitiate(target, false, requireCommitment: false))
                 return false;
             Agent.ActionStage own = Agent.GetCurrentActionStage(1);
             if (own == Agent.ActionStage.AttackReady || own == Agent.ActionStage.AttackQuickReady
@@ -833,8 +1121,11 @@ namespace CombatAI
             Vec2 to = target.Position.AsVec2 - Agent.Position.AsVec2;
             float distance = to.Length;
             Vec2 face = Agent.LookDirection.AsVec2;
-            return distance <= MeleeReach() * 1.1f && distance > 0.01f
-                && face.LengthSquared > 0.0001f && Vec2.DotProduct(face.Normalized(), to / distance) >= 0.65f;
+            Vec2 pressure = _managedPressure == target ? Vec2.Zero : ManagedPressureOffset();
+            return distance <= MeleeReach() && distance > 0.01f
+                && face.LengthSquared > 0.0001f && Vec2.DotProduct(face.Normalized(), to / distance) >= 0.65f
+                && ReleaseExposure(target, MeleeReach()) <= 0.24f
+                && ManagedGroupTactics.GroupViewSafe(ToPoint(face), ToPoint(to), ToPoint(pressure));
         }
 
         // Fallback pick for when the anchor registry has nobody for us
@@ -1231,7 +1522,7 @@ namespace CombatAI
         // vetoes real walls; a BODY inside the ~30deg command cone produces
         // a latched ~55deg sidestep on the freer side instead of a veto, and
         // the pair itself never counts as a blocker (bodyD < pd - 0.35).
-        private const float MarchSideAngle = 0.96f;   // ~55 deg
+        private const float MarchSideAngle = FootMovement.MarchSideAngle;
         private int _gpairSide;
         private float _rigStuckLastAt = -99f;       // 4w [STUCK] per-agent rate limit
         private bool _pairWantsMove;
@@ -1256,9 +1547,38 @@ namespace CombatAI
         // body inside the command cone (closer than the destination) produces
         // a latched ~55deg sidestep on the freer side instead of a veto.
         // pdGoal = distance to the destination the march is driving at.
-        private Vec2 MarchAvoid(Vec2 dir, float mag, float pdGoal)
+        private Vec2 MarchAvoid(Vec2 dir, float mag, float pdGoal, float destinationDistance = 0f)
         {
-            _gpairWall = _clear.WallFree(Agent, dir, _brainClock);
+            _localGoalDistance = destinationDistance > 0f ? destinationDistance : pdGoal;
+            Vec2 step = MarchAvoidTerrain(dir, mag, pdGoal);
+            if (step.LengthSquared < 0.0001f) return step;
+            Vec2 heading = FlatUnit(step);
+            float probe = FootMovement.FightProbe(pdGoal);
+            Vec2 clear = FromPoint(ManagedChargeTargeting.KeepClearOfGroupFights(Agent, ToPoint(Agent.Position.AsVec2),
+                ToPoint(heading), probe, side => MarchTerrainFree(FromPoint(side)) >= probe,
+                _localGroundActive ? _groundMap.BodyPositions : null));
+            if (clear.LengthSquared < 0.0001f) _pairWantsMove = false;
+            return clear * step.Length;
+        }
+
+        private float MarchTerrainFree(Vec2 unit)
+        {
+            if (!_localGroundActive) return _clear.WallFree(Agent, unit, _brainClock);
+            float distance = _groundMap.GroundFree(Agent, unit, _brainClock);
+            return float.IsNaN(distance) ? 0f : distance;
+        }
+
+        private float MarchSideFree(Vec2 unit)
+        {
+            if (!_localGroundActive) return _clear.Free(Agent, unit, _brainClock);
+            float ground = MarchTerrainFree(unit);
+            float friend = _groundMap.FriendlyAhead(unit);
+            return FootMovement.SideRoom(ground, friend);
+        }
+
+        private Vec2 MarchAvoidTerrain(Vec2 dir, float mag, float pdGoal)
+        {
+            _gpairWall = MarchTerrainFree(dir);
             if (_gpairWall < 0.30f)
             {
                 // research/30 spatial awareness (spar clearance reused): a wall
@@ -1276,9 +1596,10 @@ namespace CombatAI
             // Native occupancy rule (research 13 sec.4): enemy bodies never
             // veto a goal -- only NON-hostile bodies do. Friendlies get
             // sidesteps; enemies are pushed through (it's a melee).
-            float bodyD = _clear.NearestAgentInDir(Agent, dir, nonEnemiesOnly: true);
+            float bodyD = _localGroundActive ? _groundMap.FriendlyAhead(dir)
+                : _clear.NearestAgentInDir(Agent, dir, nonEnemiesOnly: true);
             _gpairBody = bodyD;
-            bool bodyAhead = bodyD > 0f && bodyD < pdGoal - 0.35f;
+            bool bodyAhead = FootMovement.FriendBlocks(bodyD, pdGoal);
             bool stuckBlocked = _clear.Watch.IsBlocked(dir, _brainClock);
             if (!bodyAhead && !stuckBlocked)
             {
@@ -1289,10 +1610,10 @@ namespace CombatAI
                 _gpairSide = PickMarchSide(dir);
             _gpairSideUntil = _brainClock + 0.7f;
             Vec2 esc = RotDir(dir, _gpairSide * MarchSideAngle);
-            if (_clear.WallFree(Agent, esc, _brainClock) >= 0.30f)
+            if (MarchTerrainFree(esc) >= 0.30f)
                 return new Vec2(esc.x * mag, esc.y * mag);
             esc = RotDir(dir, -_gpairSide * MarchSideAngle);
-            if (_clear.WallFree(Agent, esc, _brainClock) >= 0.30f)
+            if (MarchTerrainFree(esc) >= 0.30f)
             {
                 _gpairSide = -_gpairSide;
                 return new Vec2(esc.x * mag, esc.y * mag);
@@ -1346,11 +1667,14 @@ namespace CombatAI
             _nmReturningToLine = false;
             _nmFacingDir = Vec2.Zero;
             if (pd < 0.0001f || !CombatLive(victim)) { _gpairSide = 0; return Vec2.Zero; }
+            if (ManagedChargeTargeting.TryGetGroupOrder(Agent, out var lineOrder) && lineOrder.Station.Active)
+                return NmLineGoal(lineOrder, victim, reach);
             Vec2 pos = Agent.Position.AsVec2;
             Vec2 vPos = victim.Position.AsVec2;
             Vec2 vVel = victim.GetCurrentVelocity();
             float closeGate = reach * NmCloseGate;
-            bool inSwing = CommitmentActionInFlight;
+            bool inSwing = ManagedReleaseFacing;
+            bool coordinated = ManagedChargeTargeting.TryGetGroupOrder(Agent, out var order);
             bool hasLine = ManagedChargeTargeting.TryGetGroupFrame(Agent, out ManagedGroupTactics.Frame line);
             bool immediate = ManagedChargeTargeting.IsImmediateThreat(Agent, victim, pd, reach);
             var contact = new ManagedGroupTactics.Point(vPos.x, vPos.y);
@@ -1359,9 +1683,46 @@ namespace CombatAI
                 && (pd <= ManagedGroupTactics.LocalMatchupRange(reach)
                     || ManagedChargeTargeting.HasIncomingApproach(Agent, victim, pd)
                     || ManagedChargeTargeting.IsCoveringAlly(Agent, victim));
-            _nmReturningToLine = hasLine && !inSwing && !immediate
+            _nmReturningToLine = !coordinated && hasLine && !inSwing && !immediate
                 && line.ShouldRecover(urgentMatchup);
             if (_nmReturningToLine) return NmRejoinLine(line, pos);
+            if (coordinated && !inSwing && !immediate && order.Stage != ManagedGroupCoordination.Phase.Contact
+                && pd > ManagedGroupCoordination.ContactRange(reach))
+                return FollowGroupOrder(order, pos);
+            if (coordinated) NmTrackRelease(victim);
+            if (coordinated && !inSwing
+                && _managedLineRelief.TryGoal(order, _brainClock, victim.Index, ToPoint(pos), contact, reach, out var relief))
+            {
+                _managedFootwork = default;
+                _nmFacingDir = FromPoint(order.Forward);
+                Vec2 step = FromPoint(relief) - pos;
+                float distance = step.Length;
+                NmSetTact(TacticalState.Engage, "pull-back-line");
+                NmNoteLog("pull-back-line", pd, distance, 0.65f);
+                if (distance <= 0.18f) return Vec2.Zero;
+                Vec2 direction = step / distance;
+                Vec2 allowed = MarchAvoid(direction, 0.65f, distance);
+                _pairWantsMove = Vec2.DotProduct(direction, FlatUnit(allowed)) >= 0.8f;
+                return _pairWantsMove ? allowed : Vec2.Zero;
+            }
+            if (coordinated && pd <= reach
+                && NmExchangeStep(order, victim, pos, pd, reach, repair: true,
+                    out var exchangeGoal, out var exchangeMove))
+            {
+                _managedFootwork = default;
+                Vec2 step = FromPoint(exchangeGoal) - pos;
+                float distance = step.Length;
+                bool repairing = exchangeMove == ManagedGroupCoordination.ExchangeMove.Repair;
+                string reason = NmExchangeReason(exchangeMove);
+                NmSetTact(TacticalState.Engage, reason);
+                Vec2 dir = step / distance;
+                Vec2 allowed = MarchAvoid(dir, 0.5f, distance);
+                _pairWantsMove = Vec2.DotProduct(dir, FlatUnit(allowed)) >= (repairing ? 0.99f : 0.75f);
+                _managedPriorityMove = _pairWantsMove && (repairing
+                    || exchangeMove == ManagedGroupCoordination.ExchangeMove.GiveGround);
+                NmNoteLog(reason, pd, distance, 0.5f);
+                return _pairWantsMove ? allowed : Vec2.Zero;
+            }
             // While answering a threat away from the group, do not steer on the borrowed ally frame.
             bool detached = hasLine && line.Rejoining;
             if (detached) hasLine = false;
@@ -1428,7 +1789,9 @@ namespace CombatAI
             var self = new ManagedGroupTactics.Point(pos.x, pos.y);
             bool needsSpace = !inSwing && _gfAttOnMe >= 2 && _gfAtk.Exists(a => CombatLive(a)
                 && ManagedGuardThreat(a, ready: false, releasing: a.GetCurrentActionStage(1) == Agent.ActionStage.AttackRelease));
-            var fight = inSwing ? self : (hasLine ? line : default).FightGoal(self, contact, reach, needsSpace);
+            var fight = inSwing ? self : coordinated ? _managedFootwork.Goal(order, _brainClock, victim.Index, self, contact, reach, needsSpace,
+                _managedExchangeFootwork.IsSettlingRepair(victim.Index, _brainClock))
+                : (hasLine ? line : default).FightGoal(self, contact, reach, needsSpace);
             Vec2 stepToFight = new Vec2(fight.X - pos.x, fight.Y - pos.y);
             float move = stepToFight.Length;
             string phase = move <= 0.18f ? "hold-line" : needsSpace && pd < reach * 0.85f ? "make-space"
@@ -1441,9 +1804,95 @@ namespace CombatAI
                 return Vec2.Zero;
             }
             _pairWantsMove = true;
-            float mag = move < 0.9f ? 0.6f : 0.85f;
+            float mag = coordinated && pd <= reach && !needsSpace ? Math.Max(0.3f, Math.Min(0.6f, move / 0.75f))
+                : move < 0.9f ? 0.6f : 0.85f;
             NmNoteLog(phase, pd, move, mag);
-            return MarchAvoid(stepToFight / move, mag, move + 0.35f);
+            return MarchAvoid(stepToFight / move, mag, move + 0.35f, move);
+        }
+
+        private void NmTrackRelease(Agent victim)
+        {
+            if (_nmExchangeVictim != victim.Index) { _nmExchangeVictim = victim.Index; _nmExchangeReleaseAt = -99f; }
+            if (victim.GetCurrentActionStage(1) == Agent.ActionStage.AttackRelease) _nmExchangeReleaseAt = _brainClock;
+        }
+
+        private static string NmExchangeReason(ManagedGroupCoordination.ExchangeMove move)
+            => move == ManagedGroupCoordination.ExchangeMove.Repair ? "formation-repair"
+                : move == ManagedGroupCoordination.ExchangeMove.Press ? "exchange-press"
+                : move == ManagedGroupCoordination.ExchangeMove.GiveGround ? "exchange-give" : "exchange-outside";
+
+        // The short press / give-ground / outside step on an exchange cue.
+        private bool NmExchangeStep(ManagedGroupCoordination.Order order, Agent victim, Vec2 pos, float pd, float reach,
+            bool repair, out ManagedGroupTactics.Point goal, out ManagedGroupCoordination.ExchangeMove move)
+        {
+            Vec2 vPos = victim.Position.AsVec2;
+            Agent.ActionStage victimStage = victim.GetCurrentActionStage(1);
+            Agent.ActionStage ownStage = Agent.GetCurrentActionStage(1);
+            bool enemyReady = victimStage == Agent.ActionStage.AttackReady || victimStage == Agent.ActionStage.AttackQuickReady;
+            bool release = victimStage == Agent.ActionStage.AttackRelease;
+            bool free = !ManagedReleaseFacing && ownStage != Agent.ActionStage.Defend
+                && ownStage != Agent.ActionStage.DefendParry && !DodgeOwnsBody && _dodgeTime <= 0f
+                && !(release && ManagedGuardThreat(victim, false, true));
+            Vec2 aim = (vPos - pos) / pd;
+            bool opening = !enemyReady && !release && (_brainClock - _nmExchangeReleaseAt <= 0.4f
+                || Vec2.DotProduct(victim.GetCurrentVelocity(), aim) > 0.3f);
+            bool flank = !ManagedChargeTargeting.IsTargeting(victim, Agent)
+                && Vec2.DotProduct(FlatUnit(ViewFacingOf(victim)), -aim) < 0.7f;
+            var repairFacing = repair && order.HasRepair && !enemyReady && !release
+                && !_gfAtk.Exists(a =>
+                {
+                    if (a == victim || !CombatLive(a)) return false;
+                    Agent.ActionStage stage = a.GetCurrentActionStage(1);
+                    return IsSwingStage(stage)
+                        && ManagedGuardThreat(a, stage != Agent.ActionStage.AttackRelease, stage == Agent.ActionStage.AttackRelease);
+                })
+                ? ToPoint(FlatUnit(ViewFacingOf(Agent))) : default;
+            return _managedExchangeFootwork.TryGoal(order, _brainClock, victim.Index, ToPoint(pos), ToPoint(vPos), reach,
+                free, opening, enemyReady && (Baited || order.UnderPressure)
+                    && ManagedGuardThreat(victim, true, false), flank,
+                out goal, out move, repairFacing);
+        }
+
+        // Fight from the slot in the line (ManagedBattleLine). Exchange steps are
+        // allowed while they stay close to that place.
+        private Vec2 NmLineGoal(ManagedGroupCoordination.Order order, Agent victim, float reach)
+        {
+            ManagedBattleLine.Station station = order.Station;
+            Vec2 pos = Agent.Position.AsVec2;
+            bool hasTarget = CombatLive(victim);
+            Vec2 vPos = hasTarget ? victim.Position.AsVec2 : pos;
+            float pd = hasTarget ? (vPos - pos).Length : float.MaxValue;
+            _gpairWall = -1f; _gpairBody = -1f;
+            _pairWantsMove = false;
+            _nmFacingDir = FromPoint(station.Forward);
+            _nmReturningToLine = station.Mode == ManagedBattleLine.Mode.Regroup;
+            var self = ToPoint(pos);
+            var contact = ToPoint(vPos);
+            Vec2 step = FromPoint(_managedLineKeeper.Step(station, _brainClock, Agent.Index, self, contact, hasTarget,
+                reach, out float pace, out string phase));
+            _managedPriorityMove = step.LengthSquared > 0.42f * 0.42f
+                || station.Mode == ManagedBattleLine.Mode.Backing && step.LengthSquared > 0.01f
+                || station.Mode == ManagedBattleLine.Mode.Exposed;
+            if (hasTarget && pd <= reach)
+            {
+                NmTrackRelease(victim);
+                if (!_managedPriorityMove && pd > 0.01f && station.Mode != ManagedBattleLine.Mode.Backing
+                    && NmExchangeStep(order, victim, pos, pd, reach, repair: false, out var goal, out var move)
+                    && (goal - station.FightPoint(self, contact, reach, reach * 0.8f)).Length <= 0.9f)
+                {
+                    step = FromPoint(goal) - pos;
+                    pace = 0.5f;
+                    phase = NmExchangeReason(move);
+                    _managedPriorityMove = move == ManagedGroupCoordination.ExchangeMove.GiveGround;
+                }
+            }
+            float distance = step.Length;
+            NmSetTact(station.Mode == ManagedBattleLine.Mode.Regroup ? TacticalState.Regroup
+                : pd <= reach ? TacticalState.Engage : TacticalState.GroupAdvance, phase);
+            NmNoteLog(phase, hasTarget ? pd : distance, distance, pace);
+            if (distance <= 0.05f) { _gpairSide = 0; return Vec2.Zero; }
+            _pairWantsMove = true;
+            return MarchAvoid(step / distance, pace, distance);
         }
 
         private Vec2 NmRejoinLine(ManagedGroupTactics.Frame line, Vec2 pos)
@@ -1459,45 +1908,93 @@ namespace CombatAI
             return MarchAvoid(to / d, speed, d);
         }
 
-        private Vec2 ManagedCombatFacing(bool attacking)
+        private Vec2 ManagedCombatFacing()
         {
             Vec2 pos = Agent.Position.AsVec2;
-            ManagedChargeTargeting.TryGetMatrixTarget(Agent, out Agent target);
+            Agent target = _gfPair;
+            if (ManagedReleaseFacing)
+            {
+                Agent releasingAt = CombatLive(_managedReleaseTarget) ? _managedReleaseTarget : target;
+                if (CombatLive(releasingAt)) return FlatUnit(releasingAt.Position.AsVec2 - pos);
+            }
             Vec2 toTarget = CombatLive(target) ? target.Position.AsVec2 - pos : Vec2.Zero;
             var aim = ToPoint(FlatUnit(toTarget));
             var guard = ToPoint(_managedGuardFacing);
-            if (attacking)
-                return FromPoint(ManagedGroupTactics.CombatFacing(target == _duelTarget ? aim : default,
-                    default, default, guard, true, false));
-            if (guard.Length > 0.001f)
-                return FromPoint(ManagedGroupTactics.CombatFacing(aim, default, default, guard, false, false));
+            var view = _localGroundActive ? _groundMap.Local.Look : ToPoint(ViewFacingOf(Agent));
+            if (_pressurePlan.Look.Length > 0.01f)
+            {
+                var other = _managedGuardSource == target ? ToPoint(ManagedPressureOffset()) : aim;
+                return FromPoint(guard.Length < 0.01f ? _pressurePlan.Look
+                    : PressureFootwork.GuardHeading(view, other, guard, _pressurePlan.Look));
+            }
 
             Vec2 front = _nmFacingDir;
+            bool coordinated = ManagedChargeTargeting.TryGetGroupOrder(Agent, out var order);
+            if (coordinated)
+                front = FromPoint(order.Station.Active ? order.Station.Forward
+                    : order.LocalFrame.HasAllies && CombatLive(target) ? order.LocalFrame.Forward : order.Forward);
             if (front.LengthSquared < 0.0001f && ManagedChargeTargeting.TryGetGroupFrame(Agent, out var line)
                 && line.HasAllies && !line.Rejoining)
                 front = new Vec2(line.Forward.X, line.Forward.Y);
 
-            Vec2 pressure = Vec2.Zero;
+            Vec2 pressure = FlatUnit(ManagedPressureOffset());
             float range = ManagedGroupTactics.LocalMatchupRange(MeleeReach());
-            float nearest = range * range;
-            foreach (var entry in _gfLookScan)
-            {
-                Agent threat = entry.e;
-                if (!CombatLive(threat) || threat == target || !Agent.IsEnemyOf(threat)) continue;
-                Vec2 bearing = threat.Position.AsVec2 - pos;
-                if (bearing.LengthSquared >= nearest || bearing.LengthSquared < 0.0001f
-                    || !ManagedChargeTargeting.IsTargeting(threat, Agent)) continue;
-                nearest = bearing.LengthSquared;
-                pressure = FlatUnit(bearing);
-            }
             if (aim.Length < 0.001f && CombatLive(_gfNearest) && Agent.IsEnemyOf(_gfNearest))
                 aim = ToPoint(FlatUnit(_gfNearest.Position.AsVec2 - pos));
-            bool closingIn = CombatLive(target) && !_nmReturningToLine && toTarget.Length <= range * 1.5f;
-            return FromPoint(ManagedGroupTactics.CombatFacing(aim, ToPoint(front), ToPoint(pressure), guard, false, closingIn));
+            bool closingIn = CombatLive(target) && toTarget.Length <= range * (_nmReturningToLine ? 1f : 1.5f);
+            return FromPoint(ManagedGroupTactics.CombatFacing(view, aim, ToPoint(front), ToPoint(pressure),
+                guard, false, closingIn, _managedPressureUrgent));
+        }
+
+        private static int _managedFacingLogs, _managedPressureLogs;
+        private float _managedFacingLogAt = -99f;
+        private void LogManagedFacing(Vec2 requested)
+        {
+            bool joint = _pressurePlan.Look.Length > 0.01f;
+            if ((joint ? _managedPressureLogs >= 600 : _managedFacingLogs >= 600)
+                || _brainClock - _managedFacingLogAt < 0.25f) return;
+            Vec2 aim = CombatLive(_gfPair) ? _gfPair.Position.AsVec2 - Agent.Position.AsVec2 : Vec2.Zero;
+            if (_managedPressure == null && (aim.LengthSquared < 0.0001f || aim.Length > 3f * MeleeReach())) return;
+            _managedFacingLogAt = _brainClock;
+            if (joint) _managedPressureLogs++; else _managedFacingLogs++;
+            float Yaw(Vec2 dir) => dir.LengthSquared > 0.0001f ? MathF.Atan2(dir.y, dir.x) * 57.29578f : float.NaN;
+            CombatAiLog.Log($"[GFACE] #{Agent.Index} pair=#{_gfPair?.Index ?? -1} aim={Yaw(aim):F1} " +
+                $"requested={Yaw(requested):F1} look={Yaw(ViewFacingOf(Agent)):F1} body={Yaw(Agent.Frame.rotation.f.AsVec2):F1} " +
+                $"threat=#{_managedPressure?.Index ?? -1} rear={_managedRearPressure} urgent={_managedPressureUrgent} " +
+                $"joint={joint} threatDist={_pressureContact.Distance:F2} eta={_pressureContact.Arrival:F2} cover={_pressurePlan.Coverage:F2} " +
+                $"guard=#{_managedGuardSource?.Index ?? -1} state={_duelState} step=({_rigGoal.x:F2},{_rigGoal.y:F2})");
         }
 
         private static ManagedGroupTactics.Point ToPoint(Vec2 dir) => new ManagedGroupTactics.Point(dir.x, dir.y);
         private static Vec2 FromPoint(ManagedGroupTactics.Point dir) => new Vec2(dir.X, dir.Y);
+
+        private Vec2 ManagedUncommittedGoal()
+        {
+            if (!ManagedChargeTargeting.TryGetGroupOrder(Agent, out var order))
+                return NativeRegroupGoal();
+            if (order.Station.Active) return NmLineGoal(order, null, MeleeReach());
+            Vec2 pos = Agent.Position.AsVec2;
+            if (order.Stage == ManagedGroupCoordination.Phase.Contact && !order.HasSecondary
+                && (FromPoint(order.Goal) - pos).Length < 0.18f)
+                return NativeRegroupGoal(allowRejoin: false);
+            return FollowGroupOrder(order, pos);
+        }
+
+        private Vec2 FollowGroupOrder(ManagedGroupCoordination.Order order, Vec2 pos)
+        {
+            _nmReturningToLine = order.Stage == ManagedGroupCoordination.Phase.Rejoin;
+            _nmFacingDir = FromPoint(order.Forward);
+            Vec2 step = FromPoint(order.Goal) - pos;
+            float d = step.Length;
+            _pairWantsMove = d > 0.18f;
+            string phase = order.Stage == ManagedGroupCoordination.Phase.Assemble ? "assemble"
+                : _nmReturningToLine ? "rejoin-group"
+                : order.Stage == ManagedGroupCoordination.Phase.Contact ? "front-contact" : "advance-group";
+            NmSetTact(_nmReturningToLine ? TacticalState.Regroup
+                : order.Stage == ManagedGroupCoordination.Phase.Contact ? TacticalState.FrontlineReady : TacticalState.GroupAdvance, phase);
+            NmNoteLog(phase, d, 0f, order.Pace);
+            return _pairWantsMove ? MarchAvoid(step / d, order.Pace, d) : Vec2.Zero;
+        }
 
         // research 29: group forward = friendly centroid -> enemy centroid over
         // live human combatants (arena: roster members only -- the arena master
@@ -1609,6 +2106,13 @@ namespace CombatAI
         private static int _tactLogCount;
         private const int MaxTactLogs = 500;
         private Vec2 _nmFacingDir, _managedGuardFacing;
+        private Agent _managedGuardSource;
+        private ManagedGroupCoordination.Footwork _managedFootwork;
+        private ManagedGroupCoordination.LineRelief _managedLineRelief;
+        private ManagedGroupCoordination.ExchangeFootwork _managedExchangeFootwork;
+        private ManagedBattleLine.Keeper _managedLineKeeper;
+        private int _nmExchangeVictim = -1;
+        private float _nmExchangeReleaseAt = -99f;
 
         private void NmSetTact(TacticalState next, string reason)
         {
@@ -1623,7 +2127,7 @@ namespace CombatAI
         private readonly System.Collections.Generic.List<(float s, int id)> _nmLineBuf =
             new System.Collections.Generic.List<(float, int)>(32);
 
-        private Vec2 NativeRegroupGoal()
+        private Vec2 NativeRegroupGoal(bool allowRejoin = true)
         {
             _gpairWall = -1f; _gpairBody = -1f;
             _pairWantsMove = false;
@@ -1633,11 +2137,11 @@ namespace CombatAI
             Vec2 pos = Agent.Position.AsVec2;
             _nmFacingDir = Vec2.Zero;
             _nmReturningToLine = false;
-            if (ManagedChargeTargeting.TryGetGroupFrame(Agent, out ManagedGroupTactics.Frame line)
+            if (allowRejoin && ManagedChargeTargeting.TryGetGroupFrame(Agent, out ManagedGroupTactics.Frame line)
                 && line.HasAllies && line.Rejoining)
                 return NmRejoinLine(line, pos);
-            Agent bestAlly = null, bestEnemy = null;
-            float bestAD = float.MaxValue, bestED = float.MaxValue;
+            Agent bestAlly = null, bestEnemy = null, bestFightingAlly = null;
+            float bestAD = float.MaxValue, bestED = float.MaxValue, bestFD = float.MaxValue;
             int nA = 0;
             foreach (Agent a in m.Agents)
             {
@@ -1649,10 +2153,18 @@ namespace CombatAI
                 {
                     if (a.Team != Agent.Team || a.HasMount) continue;
                     if (dist < bestAD) { bestAD = dist; bestAlly = a; }
+                    if (ManagedChargeTargeting.TryGetMatrixTarget(a, out Agent allyOpponent)
+                        && CombatLive(allyOpponent) && dist < bestFD)
+                    { bestFD = dist; bestFightingAlly = a; }
                     nA++;
                 }
             }
-            // Support behind a nearby teammate, not inside the team centroid.
+            // Support behind a teammate who is actually fighting when one exists:
+            // uncommitted fighters layer behind the line of contact as a second
+            // line instead of huddling behind each other away from the fight
+            // (BattleBoard finding: outnumbering survivors idled in a far corner
+            // because every nearest ally was itself uncommitted).
+            if (bestFightingAlly != null) bestAlly = bestFightingAlly;
             Vec2 goPos;
             float td;
             if (nA > 0)
@@ -1701,10 +2213,10 @@ namespace CombatAI
             {
                 float a = k * 0.785398f;
                 Vec2 p = RotDir(dir, a);
-                float fp = _clear.Free(Agent, p, _brainClock);
+                float fp = MarchSideFree(p);
                 if (fp > bestFree) { bestFree = fp; best = p; }
                 Vec2 n = RotDir(dir, -a);
-                float fn = _clear.Free(Agent, n, _brainClock);
+                float fn = MarchSideFree(n);
                 if (fn > bestFree) { bestFree = fn; best = n; }
             }
             return best;
@@ -1712,9 +2224,9 @@ namespace CombatAI
 
         private int PickMarchSide(Vec2 dir)
         {
-            float fl = _clear.Free(Agent, RotDir(dir, MarchSideAngle), _brainClock);
-            float fr = _clear.Free(Agent, RotDir(dir, -MarchSideAngle), _brainClock);
-            return fl > fr + 0.05f ? 1 : fr > fl + 0.05f ? -1 : (Agent.Index & 1) == 0 ? 1 : -1;
+            float fl = MarchSideFree(RotDir(dir, MarchSideAngle));
+            float fr = MarchSideFree(RotDir(dir, -MarchSideAngle));
+            return FootMovement.PickSide(Agent.Index, fl, fr);
         }
 
         private static Vec2 RotDir(Vec2 d, float ang)
@@ -1736,14 +2248,17 @@ namespace CombatAI
                 $"dist={d:F2} kind={_rigPlan.Kind} goal=({_rigGoal.x:F2},{_rigGoal.y:F2}) " +
                 $"wall={_gpairWall:F2} body={_gpairBody:F2} side={_gpairSide} " +
                 $"lock={(Live(cur) ? "#" + cur.Index : "-")} steer={(_steerRegistered ? 1 : 0)} " +
-                $"state={_duelState} timer={_duelTimer:F2}");
+                $"state={_duelState} timer={_duelTimer:F2} " +
+                $"attention=#{_managedPressure?.Index ?? -1} priorityMove={_managedPriorityMove} " +
+                $"local={(_localGroundActive && _spatialFootwork.Active ? _pairWantsMove ? "exit" : "hold" : "line")} " +
+                $"aligning={_managedAimUntil > 0f} resetLeft={Math.Max(0f, _managedAttackAfter - _brainClock):F2}");
         }
 
         private int _gtnLogCount;
         private float _gtnLastAt = -99f;
         // gtnative diagnostic: is NATIVE the one picking (vs our anchor
         // fallback), and how much the free-look bent the approach.
-        private void GTnLog(bool nativePickSeen)
+        private void GTnLog(bool managed)
         {
             if (_gtnLogCount >= 400 || _brainClock - _gtnLastAt < 1f) return;
             _gtnLastAt = _brainClock;
@@ -1756,7 +2271,7 @@ namespace CombatAI
             Mission mm = Agent.Mission;
             int n = mm != null && CombatLive(_gfPair) ? AlliesLockedOn(mm, _gfPair) : -1;
             CombatAiLog.Log($"[GTN] Agent #{Agent.Index}: native=#{(nativeLive ? nativePick.Index.ToString() : "-")} " +
-                $"using={(nativeLive && _gfPair == nativePick ? "native" : "weight")} " +
+                $"using={(managed ? "matrix" : nativeLive && _gfPair == nativePick ? "native" : "weight")} " +
                 $"pair=#{(CombatLive(_gfPair) ? _gfPair.Index.ToString() : "-")}(d={d:F2}) " +
                 $"lookValid={(_gfLookValid ? 1 : 0)} threats={_gfLook.Count} goal=({_rigGoal.x:F2},{_rigGoal.y:F2}) " +
                 $"n={n} att={_gfAttOnMe} layer={(_gfLayerActive ? 1 : 0)} " +
@@ -1769,7 +2284,7 @@ namespace CombatAI
         // escape burst. applyWallVeto=false for the pair path: PairMarchGoal
         // already owns _rigGoal -- the RigApplyWall candidate scan would
         // re-veto it on the bodies the march is allowed to sidestep around.
-        private void GroupSurroundings(Agent primary, bool applyWallVeto = true)
+        private void GroupSurroundings(Agent primary, bool applyWallVeto = true, bool allowRingEscape = true)
         {
             _clear.Tick(Agent, _brainClock);
             if (!_rigBoundaryDone && _clear.BoundaryDist > 1e30f)
@@ -1800,6 +2315,7 @@ namespace CombatAI
                 }
             }
 
+            if (!allowRingEscape) return;
             if (_rigGoal.LengthSquared < 0.0001f && topDir.LengthSquared > 0.0001f
                 && _rigRankedCount > 0 && _rigRanked[0].Kind != SparRigPlanner.RigMoveKind.None
                 && (applyWallVeto || _pairWantsMove))
