@@ -1153,6 +1153,8 @@ namespace CombatAI
 
         // The group release-block roll. `side` = the NON-LOCKED attacker path
         // (SideReleaseRollOk) and carries the extra side-attack miss factor.
+        private bool _releaseBaited;
+
         private bool GroupReleaseBlockRoll(Agent releaser, bool side)
         {
             float script = FightScript.BlockLogitShift;
@@ -1172,7 +1174,9 @@ namespace CombatAI
             // normals blocked less, held swings fallen for MORE (the group
             // profile owns the deltas; outside it they are 0 = no-op).
             int mv = GfMoveClass(releaser);
-            float mvDelta = CombatAiTune.BlockDelta(mv);
+            _releaseBaited = cancels > 0 || mv == PlayerCombatModel.MvHold;
+            float mvDelta = !_releaseBaited && ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission)
+                ? 0f : CombatAiTune.BlockDelta(mv);
             p = MathF.Clamp(p + mvDelta, CombatAiTune.BlockMin, CombatAiTune.BlockMax);
             if (mvDelta > 0.0001f || mvDelta < -0.0001f)
             {

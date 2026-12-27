@@ -17,7 +17,7 @@ namespace CombatAI
         internal const float EnterRange = 12f, ExitRange = 14f;
         private const float FrontRange = 14f;
         private const float FrontDepth = 2.5f;
-        private const float MinSpacing = 1.05f, MaxSpacing = 1.6f;
+        private const float MinSpacing = 1.05f, MaxSpacing = 1.6f, CloseSpacing = 1.35f;
         private const float StandoffFactor = 0.86f;
         private const float PressureLimit = 10f;
         private const float GiveStep = 0.7f;
@@ -65,12 +65,12 @@ namespace CombatAI
         internal struct Keeper
         {
             private bool _moving, _seeded;
-            private float _veer, _veerUntil, _lagUntil;
+            private float _veer, _veerUntil, _lagUntil, _sway, _swayUntil;
             private Mode _mode;
             private uint _random;
 
             public Point Step(Station station, float now, int id, Point position, Point target, bool hasTarget,
-                float reach, out float pace, out string phase)
+                float reach, out float pace, out string phase, bool readying = false)
             {
                 if (!_seeded) { _seeded = true; _random = Seed(id); }
                 if (station.Mode != _mode)
@@ -92,7 +92,13 @@ namespace CombatAI
                 if (now < _lagUntil || distance < (_moving || outOfReach ? 0.1f : 0.28f))
                 {
                     _moving = false;
-                    return default;
+                    if (!readying || !hasTarget || now < _lagUntil || station.Mode != Mode.Line && station.Mode != Mode.Push)
+                        return default;
+                    Point shift = ReadyStep(station, now, position, target, goal, reach, standoff);
+                    if (shift.Length <= 0.1f) return default;
+                    pace = 0.45f;
+                    phase = "ready-step";
+                    return shift;
                 }
                 _moving = true;
                 if (station.Mode == Mode.Line) phase = "line-step";
@@ -113,6 +119,19 @@ namespace CombatAI
                     direction = new Point(direction.X * c - direction.Y * s, direction.X * s + direction.Y * c);
                 }
                 return direction * distance;
+            }
+
+            private Point ReadyStep(Station station, float now, Point position, Point target, Point goal,
+                float reach, float standoff)
+            {
+                if ((target - position).Length > reach) return default;
+                if (now >= _swayUntil)
+                {
+                    _sway = _sway > 0f ? -1f : 1f;
+                    _swayUntil = now + 0.6f + 0.4f * Next(ref _random);
+                }
+                Point from = goal + station.Lateral * (_sway * 0.25f) - target;
+                return target + from.Unit * Clamp(from.Length, standoff * 0.9f, reach * 0.97f) - position;
             }
         }
 
@@ -270,6 +289,7 @@ namespace CombatAI
             var places = new float[m];
             var across = new float[m];
             var matched = new int[m];
+            var abreastOfLine = new bool[m];
             float spacing = abreast < 2 ? 0f : m <= n ? Clamp(width / (abreast - 1), MinSpacing, MaxSpacing)
                 : Clamp((width + 1.2f) / (abreast - 1), 0.95f, MaxSpacing);
             float first = (theirMin + theirMax) * 0.5f - spacing * (abreast - 1) * 0.5f;
@@ -287,6 +307,7 @@ namespace CombatAI
                     order++;
                 }
                 places[i] = Side(line[i]) + Clamp(want - Side(line[i]), -1.2f, 1.2f);
+                abreastOfLine[i] = !behind && !wraps;
                 // A wrapping fighter stands level with the end man, facing in.
                 across[i] = TheirDepth(want) - (wraps ? 0.2f : reach * StandoffFactor) - (behind ? 1.4f : 0f);
                 matched[i] = 0;
@@ -307,6 +328,21 @@ namespace CombatAI
             for (int i = 1; i < m; i++) spread[i] = Math.Max(spread[i], spread[i - 1] + 0.9f);
             for (int i = m - 2; i >= 0; i--) places[i] = Math.Min(places[i], places[i + 1] - 0.9f);
             for (int i = 0; i < m; i++) places[i] = (places[i] + spread[i]) * 0.5f;
+            float Shift(int i, float move)
+            {
+                if (!_units.TryGetValue(line[i].Target, out Unit foe) || !hostile(line[i].Team, foe.Team)
+                    || (foe.Position - line[i].Position).Length > reach + 1f) return move;
+                float limit = Math.Max(Math.Abs(places[i] - Side(foe)), reach * 0.6f);
+                return Clamp(places[i] + move, Side(foe) - limit, Side(foe) + limit) - places[i];
+            }
+            for (int pass = 0; pass < 2; pass++)
+                for (int i = 1; i < m; i++)
+                {
+                    float excess = places[i] - places[i - 1] - CloseSpacing;
+                    if (excess <= 0f || excess > 3f || !abreastOfLine[i] || !abreastOfLine[i - 1]) continue;
+                    places[i - 1] += Shift(i - 1, excess * 0.5f);
+                    places[i] += Shift(i, -excess * 0.5f);
+                }
 
             int enemyFormed = 0, ourFormed = 0;
             foreach (Unit e in near) if (formed(e.Id)) enemyFormed++;

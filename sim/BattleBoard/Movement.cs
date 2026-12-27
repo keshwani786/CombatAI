@@ -88,7 +88,7 @@ namespace BattleBoard
             f.PressurePlan = default;
             Fighter opponent = Facing.NearestOpponent(w, f);
             Fighter threat = Facing.Attention(w, f, opponent, out _, out var contact);
-            if (!f.Combat.PlantsFeet && opponent != null && threat != null && opponent != threat
+            if (!f.Combat.AimsSwing && opponent != null && threat != null && opponent != threat
                 && f.PressureFootwork.Choose(f.Map, w.Now, opponent.Id, Point(opponent.Pos), Point(opponent.Vel),
                     contact, Fighter.Reach, delta => SpatialRouteFree(w, targeting, f, delta), out f.PressurePlan))
             {
@@ -101,10 +101,22 @@ namespace BattleBoard
                 return FootMovement.LocalInput(limit, f.Map.Heading);
             }
             Vector2 step = DriveCore(w, targeting, f, out phase);
+            if (f.Combat.AimsSwing && w.ById(f.Combat.AttackTarget) is Fighter struck && struck.Alive)
+            {
+                Vector2 to = struck.Pos + struck.Vel * 0.2f - f.Pos;
+                float distance = to.Length();
+                if (distance > Fighter.Reach * 0.8f)
+                {
+                    phase = "swing-follow";
+                    step = Avoid(w, f, to / distance, 1f, distance - Fighter.Reach * 0.8f + 0.4f);
+                }
+                else if (distance > 0.01f)
+                    step -= to / distance * Math.Min(0f, Vector2.Dot(step, to / distance));
+            }
             bool rear = threat != null && f.Committed >= 0 && opponent != null
                 && Vector2.Dot(Vector2.Normalize(opponent.Pos - f.Pos), Vector2.Normalize(threat.Pos - f.Pos)) < -0.25f
                 && (contact.Approaching || contact.Imminent);
-            if (!f.Combat.PlantsFeet && TrySpatialStep(w, targeting, f, step, threat, rear, contact.Releasing, out var exit))
+            if (!f.Combat.AimsSwing && TrySpatialStep(w, targeting, f, step, threat, rear, contact.Releasing, out var exit))
             {
                 float distance = exit.Length;
                 f.MoveGoalDistance = distance;
@@ -206,12 +218,6 @@ namespace BattleBoard
         private static Vector2 DriveCore(World w, Targeting targeting, Fighter f, out string phase)
         {
             phase = "idle";
-            // A release or its final alignment is the only planted phase.
-            if (f.Combat.PlantsFeet)
-            {
-                phase = "combat-hold";
-                return Vector2.Zero;
-            }
             Fighter victim = f.Committed >= 0 ? w.ById(f.Committed) : null;
             bool coordinated = targeting.GroupOrders.TryGetOrder(f.Id, out var order);
             if (coordinated && order.Station.Active)
@@ -346,7 +352,7 @@ namespace BattleBoard
             var contact = victim != null ? new Tactics.Point(victim.Pos.X, victim.Pos.Y) : default;
             float reach = Fighter.Reach;
             Vector2 step = f.LineKeeper.Step(station, w.Now, f.Id, self, contact, victim != null, reach,
-                out float pace, out phase) is var s ? new Vector2(s.X, s.Y) : default;
+                out float pace, out phase, f.Combat.IsReady) is var s ? new Vector2(s.X, s.Y) : default;
             float pd = victim != null ? (victim.Pos - f.Pos).Length() : float.MaxValue;
             f.PriorityMove = step.LengthSquared() > 0.42f * 0.42f
                 || station.Mode == CombatAI.ManagedBattleLine.Mode.Exposed

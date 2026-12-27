@@ -20,7 +20,7 @@ namespace BattleBoard
             public bool PendingOutcome, WillFeint;
             public bool IsReady => Phase == Stage.Ready || Phase == Stage.Hold || Phase == Stage.Feint || Phase == Stage.Aim;
             public bool IsAttacking => IsReady || Phase == Stage.Release;
-            public bool PlantsFeet => Phase == Stage.Aim || Phase == Stage.Release;
+            public bool AimsSwing => Phase == Stage.Aim || Phase == Stage.Release;
         }
 
         public static void Tick(World w)
@@ -33,8 +33,8 @@ namespace BattleBoard
                 Fighter target = w.ById(state.AttackTarget);
                 if (state.IsReady)
                 {
-                    Read(w, f, target, out _, out _, out bool neighbourOpen);
-                    bool switchOpening = state.Phase != Stage.Aim && neighbourOpen
+                    bool switchOpening = state.Phase != Stage.Aim
+                        && CombatAI.ManagedSuggestCommit.SwitchOffered(f.Id, w.Now)
                         && w.Now - state.ReadySince > 0.35f && Covers(target, f);
                     if (f.Id == w.PinnedId || f.Committed != state.AttackTarget || switchOpening
                         || w.Now - state.ReadySince > Tactics.GroupReadyLimit
@@ -42,7 +42,7 @@ namespace BattleBoard
                     {
                         Recover(w, f);
                         // Wait one planner pass so the switch can be granted.
-                        if (switchOpening) state.NextAttackAt = w.Now + 0.35f;
+                        if (switchOpening) state.NextAttackAt = w.Now + 0.65f;
                     }
                 }
                 if (w.Now < state.Until && state.Phase != Stage.Aim) continue;
@@ -178,7 +178,7 @@ namespace BattleBoard
                         continue;
                     }
                 }
-                Read(w, f, target, out int swingsAtMe, out bool opening, out _);
+                Read(w, f, target, out int swingsAtMe, out bool opening);
                 if (!quick && (w.Now < f.Combat.NextAttackAt
                     || w.Now - f.CommittedAt < ThinkDelay(f) * Tactics.Tempo(swingsAtMe, opening))) continue;
                 f.Combat.AttackTarget = target.Id;
@@ -204,8 +204,12 @@ namespace BattleBoard
 
         public static bool CanTakeTemporaryAttack(World w, Fighter actor, Fighter target)
         {
-            if (!actor.Alive || actor.IsPlayer || actor.Id == w.PinnedId || actor.Combat.Phase != Stage.Approach
-                || !StrikeLane(w, actor, target, Fighter.Reach * 1.15f, 0.3f)) return false;
+            return actor.Id != w.PinnedId && actor.Combat.Phase == Stage.Approach && CanAimTemporaryAttack(w, actor, target);
+        }
+
+        public static bool CanAimTemporaryAttack(World w, Fighter actor, Fighter target)
+        {
+            if (!actor.Alive || actor.IsPlayer || !StrikeLane(w, actor, target, Fighter.Reach * 1.15f, 0.3f)) return false;
             Vector2 pressure = PressureBeside(w, actor, target, out bool release);
             return !release && Clear(actor, target, pressure);
         }
@@ -236,10 +240,10 @@ namespace BattleBoard
 
         // What the enemies around me are doing, the target's neighbours included.
         private static void Read(World w, Fighter actor, Fighter target,
-            out int swingsAtMe, out bool opening, out bool neighbourOpen)
+            out int swingsAtMe, out bool opening)
         {
             swingsAtMe = 0;
-            opening = neighbourOpen = false;
+            opening = false;
             foreach (Fighter e in w.Agents)
             {
                 if (!e.Alive || e.Team == actor.Team) continue;
@@ -252,7 +256,6 @@ namespace BattleBoard
                 if (!Tactics.Opening(e.Combat.Phase == Stage.Block, attacking, aimed,
                         Vector2.Dot(e.Face, to / distance))) continue;
                 opening = true;
-                if (e != target) neighbourOpen = true;
             }
         }
 
@@ -288,7 +291,7 @@ namespace BattleBoard
 
         private static void Recover(World w, Fighter f)
         {
-            Read(w, f, w.ById(f.Combat.AttackTarget), out int swingsAtMe, out bool opening, out _);
+            Read(w, f, w.ById(f.Combat.AttackTarget), out int swingsAtMe, out bool opening);
             f.Combat.Phase = Stage.Recover;
             f.Combat.Until = w.Now + Tactics.ExchangeRecoverSeconds;
             f.Combat.NextAttackAt = Math.Max(f.Combat.NextAttackAt,

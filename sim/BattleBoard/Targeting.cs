@@ -212,6 +212,7 @@ namespace BattleBoard
                 IsLive = id => w.ById(id) is Fighter live && live.Alive,
                 HoldsBlock = id => w.ById(id) is Fighter guard && guard.Alive && guard.Combat.Phase == Exchange.Stage.Block,
                 CanAttack = (a, b) => w.ById(a) is Fighter actor && Exchange.CanTakeTemporaryAttack(w, actor, w.ById(b)),
+                CanSwitchTo = (a, b) => w.ById(a) is Fighter aimer && Exchange.CanAimTemporaryAttack(w, aimer, w.ById(b)),
                 AtFrontContact = id => Frontline.Frames.TryGetValue(id, out var frame) && frame.Contact,
                 RepositioningUnderPressure = id => w.ById(id) is Fighter moving && moving.PriorityMove
                     && moving.PressurePlan.Step.Length > 0.08f,

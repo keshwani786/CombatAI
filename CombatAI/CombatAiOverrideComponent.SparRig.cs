@@ -599,7 +599,8 @@ namespace CombatAI
             // no-shield->mirror-by-line rules, the locked target keeps plain
             // MirrorDefend (unchanged mirror rules).
             bool group = !rig && CombatAiState.GroupFightMode && _useAssignedThreats && threat != null;
-            if (!rig && !group)
+            bool managed = !rig && threat != null && ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission);
+            if (!rig && !group && !managed)
                 return MirrorDefend(dir);
             if (dir == Agent.UsageDirection.None || dir == Agent.UsageDirection.AttackEnd)
             {
@@ -608,7 +609,7 @@ namespace CombatAI
                 return Agent.MovementControlFlag.None;
             }
             bool shield = RigShield();
-            Vec2 f = Agent.Frame.rotation.f.AsVec2;
+            Vec2 f = managed ? ViewFacingOf(Agent) : Agent.Frame.rotation.f.AsVec2;
             Vec2 to = threat.Position.AsVec2 - Agent.Position.AsVec2;
             float cross = f.x * to.y - f.y * to.x;
             float dot = f.x * to.x + f.y * to.y;
@@ -625,9 +626,9 @@ namespace CombatAI
                     ? (ReferenceEquals(threat, _rigPrimary) || _rigPrimary == null)
                     : (ReferenceEquals(threat, _duelTarget) || _duelTarget == null);
             Agent.MovementControlFlag flag;
-            if (isPrimary || side == 0)
+            if (managed ? side == 0 : isPrimary || side == 0)
             {
-                if (rig && shield)
+                if ((rig || managed) && shield)
                 {
                     flag = dir == Agent.UsageDirection.AttackUp ? Agent.MovementControlFlag.DefendUp
                         : dir == Agent.UsageDirection.AttackDown ? Agent.MovementControlFlag.DefendDown
@@ -645,7 +646,7 @@ namespace CombatAI
                         : dir == Agent.UsageDirection.AttackDown ? Agent.MovementControlFlag.DefendDown
                         : (side > 0 ? Agent.MovementControlFlag.DefendLeft : Agent.MovementControlFlag.DefendRight);
             }
-            if (rig)
+            if (rig || managed && side != 0)
                 LogRigDef(threat, shield, side, dir, flag);
             return flag;
         }

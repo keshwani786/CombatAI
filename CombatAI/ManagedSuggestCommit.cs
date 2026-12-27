@@ -50,6 +50,7 @@ namespace CombatAI
             public Func<int, int, bool> Imminent;
             public Func<int, int, float> ReleaseRisk;
             public Func<int, int, bool> CanPursue { get; set; }
+            public Func<int, int, bool> CanSwitchTo { get; set; }
             // ManagedBattleLine.Fit: 2 matched, 1 fightable from the line, 0 no line, -1 breaks it.
             public Func<int, int, int> LineFit { get; set; }
             // The target is busy elsewhere and cannot guard against the actor.
@@ -82,6 +83,7 @@ namespace CombatAI
             _switchIntent.Clear();
             _logger = null;
             _logCount = 0;
+            _switchOffer.Clear();
             TemporaryAttempts = TemporarySuccesses = 0;
         }
 
@@ -98,6 +100,7 @@ namespace CombatAI
             _tempCooldown.Remove(id);
             _engaged.Remove(id);
             _switchIntent.Remove(id);
+            _switchOffer.Remove(id);
         }
 
         internal static bool IsTemporaryTarget(int actor, int target)
@@ -109,6 +112,10 @@ namespace CombatAI
         internal static int CommittedTarget(int actor, int published)
             => _temp.TryGetValue(actor, out TempState state) && !state.Returning && state.Primary >= 0
                 ? state.Primary : published;
+
+        private static readonly Dictionary<int, float> _switchOffer = new Dictionary<int, float>();
+        internal static bool SwitchOffered(int actor, float now)
+            => _switchOffer.TryGetValue(actor, out float at) && now - at < 0.5f;
 
         internal static bool WantsTemporaryQuick(int actor, int target)
             => IsTemporaryTarget(actor, target) && !_temp[actor].QuickStarted && !_temp[actor].Hit;
@@ -266,6 +273,43 @@ namespace CombatAI
                     keeper[f.Current] = i;
             }
 
+            int QuickTarget(int i, bool readied)
+            {
+                Fighter f = fighters[i];
+                if (!(keepAllowed[i] && !peeling[i] && f.Current >= 0 && !f.CurrentBlocked && combat != null
+                    && TryOption(options[i], f.Current, out Candidate curC)
+                    && EffectiveDistance(curC) <= Math.Min(TempTriggerRange, EngagementEnter(f))
+                    && ((combat.HoldsBlock?.Invoke(f.Current) == true && combat.Exposed?.Invoke(f.Id, f.Current) != true)
+                        || (combat.Exposed != null && Array.Exists(options[i], c => c.Id != f.Current
+                            && c.Distance <= f.Reach * 1.15f && combat.Exposed(f.Id, c.Id))))))
+                    return -1;
+                _tempCooldown.TryGetValue(f.Id, out float cd);
+                if (now < cd) return -1;
+                int best = -1;
+                float bestScore = float.MinValue;
+                bool blocked = combat.HoldsBlock?.Invoke(f.Current) == true;
+                foreach (Candidate c in options[i])
+                {
+                    if (c.Id == f.Current) continue;
+                    if (combat.CanPursue?.Invoke(f.Id, c.Id) == false) continue;
+                    // The switch is a quick strike sideways from the line, not a chase.
+                    if (c.Distance > f.Reach && combat.LineFit?.Invoke(f.Id, c.Id) == -1) continue;
+                    if (!blocked && combat.Exposed?.Invoke(f.Id, c.Id) != true) continue;
+                    if (c.Distance > TempCandidateMeters) continue;
+                    if (f.BackLine && c.Flank && c.Distance > 3f) continue;
+                    if (Claims(externalClaims, c.Id) != 0) continue;
+                    if (Claims(currentClaims, c.Id) >= 2) continue;   // review 3: no temp pile-on
+                    // ai141: do not temp-switch to another blocker -- the
+                    // point is to hit someone who is not turtling.
+                    if (combat.HoldsBlock?.Invoke(c.Id) == true && combat.Exposed?.Invoke(f.Id, c.Id) != true
+                        || (readied ? combat.CanSwitchTo : combat.CanAttack)?.Invoke(f.Id, c.Id) != true) continue;
+                    bool free = Claims(currentClaims, c.Id) == 0;
+                    float sc = c.Grade * (free ? 1.6f : 0.5f) * (c.Flank ? FlankFormationPenalty : 1f);
+                    if (sc > bestScore) { bestScore = sc; best = c.Id; }
+                }
+                return best;
+            }
+
             for (int i = 0; i < n; i++)
             {
                 picks[i] = -1;
@@ -353,6 +397,7 @@ namespace CombatAI
                 // --- fixed rules: no change ---
                 if (f.Held)
                 {
+                    if (QuickTarget(i, readied: true) >= 0) _switchOffer[f.Id] = now;
                     picks[i] = f.Current;
                     fixedPick[i] = true;
                     whyOf[i] = $"held:{f.HeldReason ?? "unknown"}";
@@ -376,53 +421,22 @@ namespace CombatAI
                 //     the committed target holds a block, or a neighbouring
                 //     enemy is wide open -> brief switch to a nearby suggestion
                 //     (prefer a free one), then return. ---
-                if (keepAllowed[i] && !peeling[i] && f.Current >= 0 && !f.CurrentBlocked && combat != null
-                    && TryOption(options[i], f.Current, out Candidate curC)
-                    && EffectiveDistance(curC) <= Math.Min(TempTriggerRange, EngagementEnter(f))
-                    && ((combat.HoldsBlock?.Invoke(f.Current) == true && combat.Exposed?.Invoke(f.Id, f.Current) != true)
-                        || (combat.Exposed != null && Array.Exists(options[i], c => c.Id != f.Current
-                            && c.Distance <= f.Reach * 1.15f && combat.Exposed(f.Id, c.Id)))))
                 {
-                    _tempCooldown.TryGetValue(f.Id, out float cd);
-                    if (now >= cd)
+                    int best = QuickTarget(i, readied: false);
+                    if (best >= 0)
                     {
-                        int best = -1;
-                        float bestScore = float.MinValue;
-                        bool blocked = combat.HoldsBlock?.Invoke(f.Current) == true;
-                        foreach (Candidate c in options[i])
+                        _temp[f.Id] = new TempState
                         {
-                            if (c.Id == f.Current) continue;
-                            if (combat.CanPursue?.Invoke(f.Id, c.Id) == false) continue;
-                            // The switch is a quick strike sideways from the line, not a chase.
-                            if (c.Distance > f.Reach && combat.LineFit?.Invoke(f.Id, c.Id) == -1) continue;
-                            if (!blocked && combat.Exposed?.Invoke(f.Id, c.Id) != true) continue;
-                            if (c.Distance > TempCandidateMeters) continue;
-                            if (f.BackLine && c.Flank && c.Distance > 3f) continue;
-                            if (Claims(externalClaims, c.Id) != 0) continue;
-                            if (Claims(currentClaims, c.Id) >= 2) continue;   // review 3: no temp pile-on
-                            // ai141: do not temp-switch to another blocker -- the
-                            // point is to hit someone who is not turtling.
-                            if (combat.HoldsBlock?.Invoke(c.Id) == true && combat.Exposed?.Invoke(f.Id, c.Id) != true
-                                || combat.CanAttack?.Invoke(f.Id, c.Id) != true) continue;
-                            bool free = Claims(currentClaims, c.Id) == 0;
-                            float sc = c.Grade * (free ? 1.6f : 0.5f) * (c.Flank ? FlankFormationPenalty : 1f);
-                            if (sc > bestScore) { bestScore = sc; best = c.Id; }
-                        }
-                        if (best >= 0)
-                        {
-                            _temp[f.Id] = new TempState
-                            {
-                                TempTarget = best, Primary = f.Current,
-                                Until = float.MaxValue, Started = -1f
-                            };
-                            picks[i] = best;
-                            fixedPick[i] = true;
-                            whyOf[i] = $"temp:switch(#{best})";
-                            // review 3b: reserve the temp pick in-pass so a second
-                            // agent cannot select the same temp target on stale claims
-                            AddClaim(currentClaims, best, +1);
-                            continue;
-                        }
+                            TempTarget = best, Primary = f.Current,
+                            Until = float.MaxValue, Started = -1f
+                        };
+                        picks[i] = best;
+                        fixedPick[i] = true;
+                        whyOf[i] = $"temp:switch(#{best})";
+                        // review 3b: reserve the temp pick in-pass so a second
+                        // agent cannot select the same temp target on stale claims
+                        AddClaim(currentClaims, best, +1);
+                        continue;
                     }
                 }
 

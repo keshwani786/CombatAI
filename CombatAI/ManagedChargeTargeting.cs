@@ -805,6 +805,9 @@ namespace CombatAI
                 CanAttack = (actorId, targetId) => agentById.TryGetValue(actorId, out Agent actor)
                     && agentById.TryGetValue(targetId, out Agent victim)
                     && mission.GetMissionBehavior<CombatAiMissionBehavior>()?.CanTakeTemporaryAttack(actor, victim) == true,
+                CanSwitchTo = (actorId, targetId) => agentById.TryGetValue(actorId, out Agent actor)
+                    && agentById.TryGetValue(targetId, out Agent victim)
+                    && mission.GetMissionBehavior<CombatAiMissionBehavior>()?.CanAimTemporaryAttack(actor, victim) == true,
                 AtFrontContact = id => _frontline.Frames.TryGetValue(id, out var frame) && frame.Contact,
                 RepositioningUnderPressure = id => GroupLedCharge && agentById.TryGetValue(id, out Agent actor)
                     && mission.GetMissionBehavior<CombatAiMissionBehavior>()?.RepositioningUnderPressure(actor) == true,

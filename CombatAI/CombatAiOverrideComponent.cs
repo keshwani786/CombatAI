@@ -1922,7 +1922,9 @@ namespace CombatAI
                     // Also covers a _defendAllowed=false chain -- that chain-
                     // level "never defends" roll produces the same statue the
                     // failed release roll did, so it gets the same misread.
-                    _misreadDefendFlag = defends && _defendAllowed
+                    bool managed = ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission);
+                    if (managed && defends) _defendAllowed = true;
+                    _misreadDefendFlag = defends && _defendAllowed || managed && !_releaseBaited
                         ? Agent.MovementControlFlag.None
                         : GroupMisreadLine(BlockFlagVs(target, target.GetCurrentActionDirection(1)));
                 }
@@ -7974,7 +7976,8 @@ namespace CombatAI
             // WASD input channel (planner world dir -> facing-relative vector).
             bool sparRigInput = driving && _rigDriving && !faceFrame && !freeFramePolicy
                 && !groupNativeMove   // 4x: native owns the legs -- no input writer
-                && !DodgeOwnsBody && !_handOffToNative && locoStage != Agent.ActionStage.AttackRelease;
+                && !DodgeOwnsBody && !_handOffToNative
+                && (managedScopeSteer || locoStage != Agent.ActionStage.AttackRelease);
             Vec2 bmGoal = Vec2.Zero;
             if (duelInputActive)
             {

@@ -276,7 +276,7 @@ namespace BattleBoard
                 }
                 else
                 {
-                    var stick = f.Combat.PlantsFeet ? default : f.Stick;
+                    var stick = f.Stick;
                     if (stick.Length > 0.01f && !Movement.KeepsGuardCovered(w, f))
                     {
                         stick = default;

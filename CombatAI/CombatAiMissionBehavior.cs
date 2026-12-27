@@ -498,7 +498,7 @@ namespace CombatAI
         // back to -1, group EngagementMap.Reset()).
         public static void DisableAllModes()
         {
-            ManagedChargeTargets = false;
+            ManagedChargeTargets = true;
             FixedTargetManaged = false;
             ManagedChargeTargeting.ClearFixedPairs();
             DisableTargetHookTest();
@@ -692,6 +692,10 @@ namespace CombatAI
         internal bool CanTakeTemporaryAttack(Agent actor, Agent target)
             => actor != null && _components.TryGetValue(actor.Index, out CombatAiOverrideComponent component)
                 && component.CanTakeTemporaryAttack(target);
+
+        internal bool CanAimTemporaryAttack(Agent actor, Agent target)
+            => actor != null && _components.TryGetValue(actor.Index, out CombatAiOverrideComponent component)
+                && component.CanAimTemporaryAttack(target);
 
         internal float ReleaseExposure(Agent actor, Agent target, float reach)
             => _components.TryGetValue(actor.Index, out CombatAiOverrideComponent component)

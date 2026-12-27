@@ -16,7 +16,7 @@ namespace BattleBoard
 
             a.PriorityMove = true;
             Exchange.Tick(world);
-            Check(a.Combat.Phase == Exchange.Stage.Ready && !a.Combat.PlantsFeet, "ready attack planted the fighter");
+            Check(a.Combat.Phase == Exchange.Stage.Ready && !a.Combat.AimsSwing, "ready attack locked onto the swing");
             world.Now = 0.11f;
             Exchange.Tick(world);
             Check(a.Combat.Phase == Exchange.Stage.Hold && a.Combat.Releases == 0, "ready was not held before release");
@@ -31,7 +31,7 @@ namespace BattleBoard
             Check(a.Combat.Phase == Exchange.Stage.Release && a.Combat.Releases == 1, "held attack did not release");
             world.Now = a.Combat.Until + 0.01f;
             Exchange.Tick(world);
-            Check(a.Combat.Phase == Exchange.Stage.Recover && !a.Combat.PlantsFeet, "release did not open a recovery interval");
+            Check(a.Combat.Phase == Exchange.Stage.Recover && !a.Combat.AimsSwing, "release did not open a recovery interval");
             world.Now = a.Combat.Until + 0.01f;
             Exchange.Tick(world);
             Exchange.Tick(world);
@@ -89,8 +89,8 @@ namespace BattleBoard
             a.Combat.Until = world.Now;
             a.Combat.WillFeint = true;
             Exchange.Tick(world);
-            Check(a.Combat.Phase == Exchange.Stage.Feint && !a.Combat.PlantsFeet && a.Combat.Releases == 1,
-                "the fake planted the fighter or released a strike");
+            Check(a.Combat.Phase == Exchange.Stage.Feint && !a.Combat.AimsSwing && a.Combat.Releases == 1,
+                "the fake locked onto the swing or released a strike");
             CheckPlayerSupport();
             Console.WriteLine("Exchange checks passed: free loading, release alignment, recovery, side block, rear cancel, range recheck, feint, and 2v1 player support.");
             return 0;

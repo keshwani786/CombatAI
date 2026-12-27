@@ -9,6 +9,11 @@ It is written at the design level — the reasoning and the rules, with the
 tuning values that shape behavior. It is the single reference document; older
 design notes are historical background.
 
+**Build reference: December 26, 2026.** This describes the installed managed
+infantry group-fight build, including bounded give-ground and one nearby
+player-assist matchup. Live observations and proposed next changes are kept
+separate from the rules already in the build.
+
 The one-sentence summary: **a group of fighters should behave like a group —
 perceive the fight as a group, spread across the enemy as a group, move as a
 group, give and take ground as a group — while each fighter still fights his
@@ -42,8 +47,8 @@ anyone.
 
 **The line.** Once the group meets the enemy, fighters stand shoulder to
 shoulder — roughly two to three steps apart — facing the enemy front. The
-line is not rigid: there are no assigned slots in the ground, no exact
-positions. The line bends, drifts, compresses and stretches. What matters is
+line is not rigid: each fighter has a desired place on a moving line, not a
+fixed spot on the ground. The line bends, drifts, compresses and stretches. What matters is
 that fighters stay abreast of each other, at a similar depth, covering the
 enemy front rather than clustering on one part of it.
 
@@ -78,10 +83,10 @@ to face the new attacker and hand his back to the old one. Defense against a
 side attack means turning enough to block or watch — it does not mean
 abandoning his opponent.
 
-**Battle rhythm.** A fighter who is baited by a held attack, or hit through
-his guard, gives ground for a moment — and the fighters beside him give a
-little with him, so no hole opens. The line may bend backward but never
-retreats forever; each fighter has a limited budget of ground he will give.
+**Battle rhythm.** A baited hold or a hit through guard adds to pressure.
+When a fighter yields, the fighters beside him may give a little with him.
+The line can bend backward, but yielding has a budget and a single step
+does not keep extending behind the fighter.
 When the enemy formation dissolves, the balance flips: fighters push,
 outnumber, and finish rather than politely holding a line against a broken
 enemy.
@@ -100,7 +105,9 @@ Several times a second, the system takes a snapshot of the whole fight: every
 combatant's position, velocity, side, current action, weapon reach, and who
 they are committed to fight. All group-level decisions in that interval are
 made from this one consistent snapshot — never from a mixture of different
-moments. Between snapshots, individual fighters execute; they do not re-plan.
+moments. Between group snapshots, fighters still update local decisions
+using live positions and action states. A new threat can change a guard,
+heading, or step without waiting for a new target assignment.
 
 **The player is part of the picture.** A human player does not publish an
 intention, so the system infers one. Enemies within about six meters of the
@@ -120,7 +127,9 @@ not a lock.
 ## 4. Groups and formations
 
 **Groups** are proximity clusters: fighters of the same side within a few
-steps of each other chain together into a group. Groups are soft — they form,
+steps of each other can chain together into a group. The link is about
+four meters between neighbors, not four meters from a group center.
+Groups are soft — they form,
 merge, and dissolve as the battle moves. They are not permanent squads with
 commanders; they are simply "the fighters close enough to act together right
 now."
@@ -130,7 +139,7 @@ of fighters who face roughly the same direction, stand within chaining
 distance, and are at roughly the same depth along their shared facing. The
 facing used here is each fighter's real look direction — a formation is
 something fighters *do*, not something they are told. A sideways gap wider
-than about two meters breaks the line at that point, splitting the fragment
+than about 2.3 meters breaks the line at that point, splitting the fragment
 in two.
 
 A group whose members are mostly in one formation fragment is a formed group;
@@ -142,7 +151,7 @@ Everything else is local skirmishing and is handled locally.
 by looking at every engaged pair across the two groups — enemies close to
 each other and facing each other — and fitting a line through the midpoints
 of those pairs, trimming outliers so one stray pair cannot distort it. The
-border bends and moves with the real fighting. It is a description of what
+straight segment is refitted as the fight moves. It is a description of what
 is happening, not a command.
 
 ## 5. What each fighter knows: the personal map
@@ -157,8 +166,9 @@ on himself but fixed in the world:
 - **The people around him**: every fighter within about six meters, friendly
   or hostile, with their positions. The nearest ones — within a few steps —
   are also physical obstacles that block movement.
-- **The ground** (in the game itself): how far he can move in each direction
-  before something stops him, probed continuously in a ring around him.
+- **The ground** (in the game itself): how far he can move before something
+  stops him. The directional view is refreshed over time, and a chosen
+  direction is checked for actual travel before the step is applied.
 
 The crucial rule: turning his head does not rotate the map. The world stays
 where it is; only his view moves. This sounds obvious, but it is the
@@ -188,8 +198,8 @@ motion*. For every enemy in awareness range, he estimates: is this enemy
 coming for me, and how soon could he reach me?
 
 An enemy counts as approaching when he is moving mostly toward the fighter,
-closing fast enough to arrive within about a second, and at least loosely
-oriented toward the fighter. The orientation bar is deliberately low for a
+closing fast enough to reach his own striking distance within about a
+second, and at least loosely oriented toward the fighter. The orientation bar is deliberately low for a
 human player — a player sprinting toward someone's back is dangerous even if
 he is not perfectly aimed, because players feint directions constantly.
 
@@ -202,10 +212,10 @@ plan around.
 
 Two things are critical about pressure. First, it arrives *early* — while
 there is still time to step, not when the attacker is already in reach.
-Second, **pressure is not a target**. The fighter's committed opponent does
-not change because someone is approaching. Pressure shapes where he looks,
-where he steps, and what he blocks — never who he is fighting. Target changes
-go through the commitment system, with its own much slower rules.
+Second, **pressure is not a target**. Noticing someone can change how the
+fighter looks, steps, or blocks without changing whom he fights. The same
+enemy may qualify for a real switch through the separate commitment rules,
+for instance as an immediate attacker with no viable answer.
 
 ---
 
@@ -217,8 +227,8 @@ The target system is built on a deliberate separation between **suggestions**
 and **commitments**.
 
 A suggestion is information: "these enemies near you are relevant, and here
-is how suitable each one is." Every fighter carries a small set of
-suggestions — usually at most three meaningful ones — built from the shared
+is how suitable each one is." Every fighter carries a set of relevant
+suggestions built from the shared
 picture: who is in front, who is to the sides, who is free, who is already
 fighting whom, who is coming at the fighter, what it would cost to reach
 each one. A suggestion is never an order.
@@ -299,8 +309,10 @@ Within a tier, candidates are compared by grade. The grade folds together:
 Commitments would flicker uselessly if they changed the instant a marginally
 better option appeared. Several mechanisms prevent that:
 
-- **In-flight actions are sacred.** A swing, a held attack, a block — once
-  started, they finish. Nothing retargets mid-action.
+- **An action can reserve a matchup.** A swing already released is not
+  redirected. A held attack or active guard can defer a switch; a ready
+  attack can still be cancelled into defense or dropped for an eligible
+  quick opening. Keeping the target is not the same as forcing the swing.
 - **Melee stickiness.** Once actually engaged with an opponent at close
   range, the fighter keeps him unless a higher-tier rule fires. Marginal
   alternatives do not pull a fighter out of a fight he is in.
@@ -326,11 +338,23 @@ preference, a centralized pass resolves conflicts:
 - Sharing is capped: at most two fighters per enemy under normal
   circumstances. If every legitimate suggestion is claimed, a fighter may
   join a one-on-one fight to make it two-on-one — but never pile onto a
-  fight that already has two.
+  fight that already has two through ordinary sharing. Existing claims and
+  urgent self-defense are handled separately; this is not a promise that
+  three attack animations can never overlap in a live fight.
 - If even that is impossible, the fighter takes an explicit **hold**: he
   stays available, supports, defends, and waits for the picture to change.
   A fighter in hold never starts opportunistic attacks — he is a reserve,
   not a loose cannon.
+
+**Helping the player without breaking the line.** When an enemy is covered
+only by the player and is within the player's melee release range, one
+otherwise unmatched teammate can join if that enemy is already within the
+teammate's own release range and in front of them. The same range allowance
+applies to both: up to about 105% of personal melee reach. The teammate's
+lane and formation fit must permit the fight. This is a fallback after
+ordinary matchups, not an order to chase or a license to add a third
+attacker. It gives the teammate an opponent; the usual rules still decide
+whether to ready a swing, hold it, defend, or release.
 
 ## 12. The temporary quick switch
 
@@ -341,10 +365,12 @@ looking away; or the target himself holding a block that cannot be got round.
 
 - The fighter reads every enemy within reach, not only his own: who is
   blocking, who is loading, who is swinging, and at whom.
-- If he is already loaded and his opponent's guard is on his line while a
-  neighbour is open, he drops the ready into a guard and takes the opening.
-- It is one swing. After it, hit or not, he returns to his opponent. A short
-  cooldown separates switches.
+- If his opponent covers the loaded attack and a neighbour is open, he can
+  drop the ready and wait for the switch to be granted. The opening still
+  has to pass the normal reach, safety, and matchup checks.
+- The window allows one quick swing and can end sooner if it becomes
+  unsafe or the candidate is lost. Return to the primary if that matchup is
+  still valid; otherwise choose normally. A cooldown separates switches.
 - **Teammates are told it is a switch.** The original opponent stays claimed
   for the whole excursion, so nobody abandons their own matchup to pick up a
   man who only looks free.
@@ -370,10 +396,11 @@ looking away; or the target himself holding a block that cannot be got round.
 
 The line is the group's answer to a formed enemy: a shared, shifting
 arrangement of fighters abreast of each other, facing the enemy front. It is
-deliberately **not** a formation in the strategy-game sense. There are no
-fixed slots in the ground, no exact positions, no rigid shape. Instead, the
-line is defined by relationships: who stands beside whom, roughly how far
-apart, and roughly at what depth relative to the enemy.
+deliberately **not** a formation in the strategy-game sense. Fighters do
+have desired places with forward depth and lateral spacing; those places
+move with the line instead of being fixed spots on the ground. The line
+remembers left-to-right order, eases depth against nearby neighbors, and
+avoids sending a fighter through another exchange just to reach a slot.
 
 The line exists to solve four problems at once: covering the enemy front end
 to end, keeping friends close enough to support each other, preventing
@@ -388,10 +415,11 @@ When a group approaches the enemy, the line assembles in stages:
 - **The advance**: the group moves toward the enemy together. Individual
   matchmaking may already be happening in the targeting layer, but movement
   is still collective.
-- **Contact**: as the front edge reaches engagement range, the fighters
-  spread sideways into their final lateral arrangement. This is where the
-  line truly appears — each fighter claims a place along the front rather
-  than stacking behind the man in front.
+- **Contact**: the line starts planning in the approach, at about 12 meters,
+  and stays active across a larger gap, roughly 14 meters, rather than
+  flickering on and off. Fighters spread along the enemy front instead of
+  stacking behind each other; as they engage, the current matchup can
+  adjust the place without freely swapping neighbors.
 - **Fighting**: the line becomes a reference, not a commander. Fighters hold
   roughly their lateral positions, drift with their neighbors, and deviate
   only as far as their matchup genuinely requires.
@@ -417,10 +445,11 @@ dictated. Instead each fighter manages his own depth within a shared frame:
   system is allowed to reconsider. This is the mechanism that makes "fight
   in formation" enforceable: the line defines which fights are possible.
 
-Lateral spacing aims for roughly one to one and a half meters between
-neighbors — close enough to support, wide enough to swing. The line compresses when outnumbered
-(accepting closer spacing to avoid being flanked) and stretches when
-outnumbering (to envelop).
+Lateral spacing aims for about 1.05 to 1.6 meters between neighbors — close
+enough to support, wide enough to swing. Depth follows the opposing front
+and weapon reach. A normal line station is set at about 86% of reference
+reach from the enemy front; local fighting distance is a separate decision
+adapted to the fighter's own matchup.
 
 ## 17. Modes of the line
 
@@ -434,14 +463,14 @@ front, or the enemy line is broken. Fighters close past normal reach depth,
 press their opponents, and accept more crowding to finish fights. Push is
 not a charge — it is the whole line leaning forward together.
 
-**Give ground** — a localized reaction, not a mode of the whole line. When a
-fighter is baited or hit through guard, he gives a step or two of ground.
-His immediate neighbors ease back fractionally with him, so the line bends
-rather than opening a hole. Crucially, give-ground is **budgeted**: each
-fighter has a limited amount of ground he will concede over time. Once the
-budget is spent, he stands and fights even when baited. This is what stops
-the line from being kited backward forever — the earlier failure mode where
-a patient enemy could walk the whole line back across the field.
+**Give ground** — a localized reaction, not a mode of the whole line.
+Nearby pressure builds the case for yielding, and a bait or a hit through
+guard can add to it. The planned step yields about 0.7 meters of depth from
+where it began. Rechecking the fight does not move that endpoint farther
+back. Immediate neighbors can ease back a little, so the line bends rather
+than opening a hole. Each fighter still has a limited give-ground budget;
+this change does not adjust normal fighting distance or formation places.
+An emergency step to keep two opponents in view is a separate decision.
 
 **Rejoin** — a fighter separated from the group — by knockback, pursuit, or
 bad luck — abandons whatever he is doing and returns. Rejoining outranks
@@ -492,12 +521,13 @@ physical: where a fighter *can* step depends on where he will be looking
 where he will end up standing (because the arrival position determines what
 is in front of him).
 
-The design therefore treats every significant movement as a **joint
-step-and-look plan**: a candidate step is always evaluated together with the
-facing it implies, and a facing request is always checked against the
-positions it would expose. There is no such thing as a movement decision
-made in ignorance of facing, or a facing decision made in ignorance of
-position.
+**The same matchup drives movement, steering, and attacks.** The group
+gives each fighter a desired place and a committed opponent. The movement
+decision asks where the fighter can stand; steering asks where to look
+from that position. A second threat can change both answers without
+silently replacing the matchup. If there is no commitment, the fighter
+can still follow the group, recover position, or defend, but cannot start
+a new offensive swing just because an enemy is nearby.
 
 ## 21. Where a fighter wants to stand
 
@@ -511,16 +541,20 @@ In an ordinary fight the ideal position is:
 - with no second enemy behind or beside him outside his view;
 - close to friends rather than isolated.
 
-A favourable fight is pressed; a loaded threat is given a little ground,
-within the budget described in Part IV.
+When no emergency step is needed, the fighter moves toward his place or
+holds if he is close enough. Short exchange steps can press an opening,
+make room against a ready threat, take a safe outside angle, or repair
+drift. These are distinct from the line's budgeted give-ground: they depend
+on the immediate exchange and may be vetoed by the local map.
 
 ## 22. Pressure repositioning: the 2v1 escape
 
 When a second enemy becomes a real threat — approaching fast or already
 close — the standing-position logic is replaced by pressure repositioning.
 The fighter evaluates a fan of candidate steps around himself: short steps
-in several directions, at one or two distances. Each candidate is scored as
-a *position plus a facing*, jointly:
+in eight directions, with candidate lengths of about 0.3, 0.7, and 1.25
+meters. Holding position is also a candidate. The fighter judges a
+*position plus a facing* over about half a second of predicted motion:
 
 **The step must be physically possible** — clear ground, no bodies in the
 corridor. Steps that would sweep through anyone are discarded outright.
@@ -538,10 +572,9 @@ is one where the committed opponent and the pressure threat both sit inside
 the fighter's forward vision — the fighter watches the pair of them, ready
 to guard whichever attacks. When geometry makes that impossible, the facing
 compromises toward the more dangerous enemy while the step works to make
-the geometry better. What the facing never does is snap fully onto the
-newcomer and hand the original opponent a free back. That exact behavior —
-the blind rear turn — was the failure seen in live testing that motivated
-this entire subsystem.
+the geometry better. It avoids a blind turn toward the newcomer when
+possible. An imminent strike can demand a stronger turn to guard; that is
+a defensive interruption, not a safer new place or a new commitment.
 
 **Positions near friends score better.** The natural resolution of a pinch
 is to slide toward support: a step that moves the fighter toward the nearest
@@ -554,24 +587,35 @@ candidate step is safe, the fighter holds position and defends. Standing
 still in a bad position is sometimes correct; stepping into a worse one
 never is.
 
+This is distinct from the line's bounded give-ground step. Several short
+pressure steps can still add up to a long retreat if the fighter keeps
+finding a better view farther back. The latest arena session shows this
+failure: the fighter held both opponents in view but kept conceding ground.
+The open design question is when enough room has been made to hold, or
+whether a lateral step can preserve both coverage and striking distance.
+
 ## 23. How facing behaves moment to moment
 
-Outside pressure repositioning, facing follows a clear priority:
+**Steering is not movement.** A requested look direction can differ from
+the fighter's actual view and from the heading that turns a step into
+forward, backward, or sideways movement. The fighter may look diagonally
+toward a threat while continuing a lateral step. The intended heading
+normally follows these priorities:
 
-1. **When attacking**, the fighter looks where the swing requires — at the
-   committed opponent, with the small offsets each attack type needs.
+1. **When aligning for release or releasing**, the fighter aims at the
+   opponent selected for that swing rather than keeping the free-look
+   heading. Ready attacks and feints have not committed to this yet.
 2. **When guarding or defending**, the fighter looks at the attacker — and
    here the one deliberate facing exception exists: the guard direction is
    *blended* with the joint threat-coverage direction. The fighter turns
    enough to defend, but no more than needed, keeping as much of the rest
    of the threat picture in view as the defense allows.
-3. **When free**, the fighter looks at the committed opponent — not loosely
-   in his direction, but at him, tracking him as he moves. An uncontested
-   matchup means undivided attention; the earlier failure where a fighter
-   stared at empty space while his opponent circled came from facing rules
-   that tolerated stale bearings, and that tolerance is gone.
-4. **Under pressure with no guard need**, the fighter watches the pressure —
-   again blended, never blind.
+3. **When nearby and uncontested**, the fighter tracks the live bearing of
+   the committed opponent. At distance or without a clear matchup, the
+   group front guides the advance and look.
+4. **Under pressure with no guard need**, the joint step-and-look decision
+   can hold a heading that covers both threats rather than recentering on
+   either one every time they move.
 
 A normal rear approach does not necessarily spin the fighter around. The
 design distinguishes between *knowing* and *reacting*: a distant or
@@ -598,9 +642,11 @@ The design accepts this and plans in consequence:
   rest, with some carry-through after input stops, and turns that are not
   constant-rate. Planning tolerances are sized accordingly — the design
   never depends on centimeter precision.
-- A step stops early if the world changes: a body enters the corridor, the
-  threat picture shifts, the opponent disengages. Every step is a
-  hypothesis, retested every frame.
+- A step can stop when the route or threat picture changes. A new guard
+  can also veto a step if turning to block would leave a blind spot.
+  Deliberate locomotion is suppressed during release alignment and the
+  released strike; this does not mean the animation itself cannot move
+  the fighter.
 
 ## 25. What movement never does
 
@@ -622,12 +668,24 @@ The design accepts this and plans in consequence:
 
 ## 26. The shape of a fight
 
-A committed matchup is a small state machine played against the committed
-opponent: approach, threaten, strike, recover — with defense woven through
-it. The design goals for one-on-one fighting are unchanged from the duel
-research that preceded the group work: the fighter should attack with
-timing, defend with anticipation, and never act like a button-presser
-swinging on cooldown.
+The combat state machine (FSM) runs the exchange within the chosen matchup.
+The stages have different jobs:
+
+1. **Approach or wait.** Move to a usable position or hold it, read the
+   opponent and nearby actions, then decide whether the moment is worth a
+   quick, normal, held, or feinted attack.
+2. **Wind up and hold.** Ready a direction while keeping the ability to
+   step, turn, and drop the attack to defend. A blocked line can invite a
+   redirect instead of an immediate release.
+3. **Feint and re-ready.** Cancel the old ready with a brief guard and
+   ready the new direction without committing the original strike. The
+   repositioning and defense rules still apply during the redirect.
+4. **Align and release.** Check range and exposure, align to the swing's
+   target, and release only when sufficiently centered. Before the swing
+   actually leaves the ready, an unsafe opening can still cancel it.
+5. **Recover.** Finish the swing, take a short recovery beat, and return to
+   approach. A short, context-sensitive reset helps decide when the next
+   attack can start; it does not discard the target.
 
 In group combat, everything in this part operates under one additional
 constraint that did not exist in duels: **every attack decision is made
@@ -636,21 +694,23 @@ correct in a duel can be suicide in a melee.
 
 ## 27. When the fighter attacks
 
-The governing fact: **until the release, an attack can be dropped into a block
-at any moment.** Loading, holding and feinting therefore cost almost nothing,
-and the design is generous with them and strict only with the release.
+The governing rule: **before the actual release, defense can interrupt
+the attack.** The difference between entering release alignment and the
+weapon actually swinging matters.
 
-- **To load:** the opponent is the committed one, within about one and a third
-  weapon reaches and roughly in front, and no swing is landing on the fighter
-  right now. Stepping, adjusting position or finding a better angle does not
-  forbid it.
-- **While loaded:** feet and camera are free. The fighter keeps moving for
-  position and keeps watching threats. He cancels only if the matchup is lost,
-  the opponent gets well out of range, or he must turn to defend.
-- **To release:** the opponent is actually in reach, the swing will not turn
-  the fighter's back on a close enemy, and nearby pressure stays in view. If
-  any of these fails he does not throw the attack away; he stays loaded and
-  waits for the moment, up to a couple of seconds.
+- **To load:** the opponent must be the committed one, within about 135%
+  of personal reach and roughly in front. An incoming release, the reset
+  after an exchange, or a required return to the line can delay the start;
+  ordinary stepping alone does not forbid it.
+- **While loaded:** feet and view are still free within the safety limits.
+  The fighter can wait as far out as about 160% of reach, not swing from
+  there. A lost matchup, an incoming threat, an eligible quick-switch
+  opening, or a ready lasting about 2.2 seconds can end the hold.
+- **To release:** the opponent must be within about 105% of reach, nearby
+  pressure must stay in view when turning to aim, and the turn must not
+  expose the fighter's back. If a safe release is not yet available, the
+  fighter can stay loaded briefly. Final alignment has up to about half a
+  second; failure to align safely cancels rather than forcing a strike.
 
 **What the neighbours are doing sets the temper.** An opening nearby means
 press: the pause before the next attack shrinks. Two or more swings loaded at
@@ -659,9 +719,10 @@ itself a reason to stop attacking.
 
 ## 28. Holds, feints and falling for them
 
-Held attacks and feints are a normal part of group fighting, not an exception:
-roughly a third of attacks are held and a little under a third are feints,
-with up to two redirects. They are performed with the camera free, so the
+Held attacks and feints are a normal part of group fighting, not an exception.
+The ordinary attack choice gives held attacks about a 35% share and feints
+about 30%, before quick openings and reactive redirects. A feint chain is
+bounded at four redirects. They are performed with the camera free, so the
 fighter keeps watching the fight around him while he baits.
 
 Fighters also **fall for them**. Facing a long hold, a fighter will often
@@ -690,16 +751,13 @@ the position he wanted. Defense is an interruption, not a change of mind.
 ## 30. Hit reactions and giving ground
 
 When a fighter is hit — or baited into a bad block — the reaction is
-physical before it is tactical: he gives ground, a step or two, involuntarily
-flavored but deliberately shaped. The step back is chosen like any other
-step: away from the attacker, never through bodies, never into a worse blind
-spot. Neighbors ease with him, as described in the line design, and his
-give-ground budget accrues.
-
-A fighter at the end of his budget stands and fights even when hurt. The
-alternative — endless retreat — was worse: it dissolved lines, isolated
-individuals, and turned every bait into ground conceded across the whole
-front.
+physical before it is tactical. A bad exchange adds to local pressure; it
+does not order an automatic retreat every time. When the line calls for a
+step back, the fighter yields a bounded amount and can stop early if the
+step becomes unsafe. Neighboring fighters may ease with him. When the
+give-ground budget is spent, the line no longer asks for another retreat
+on that basis. A real flank or incoming strike can still justify a
+separate defensive step.
 
 ## 31. Deaths, gaps, and the changing fight
 
@@ -719,32 +777,29 @@ individuals scattering.
 
 ## 32. Outnumbering and finishing
 
-When the enemy formation dissolves — when there is no longer a front to
-hold against — the design's center of gravity shifts from coverage to
-concentration:
+When the local enemy front is weak or broken and the group has enough of
+an advantage, the line can switch from holding to a push. The tactical goal
+shifts from coverage toward concentration:
 
-- Free fighters no longer wait for the coverage rules to assign them;
-  joining existing fights becomes attractive in itself, within the sharing
-  cap.
-- The line relaxes. Depth and spacing rules loosen because there is no
-  enemy line to mirror; what remains is the anti-pinch logic, which never
-  relaxes.
+- Free fighters can join a suitable nearby fight within the normal sharing
+  rules rather than pursue an isolated enemy farther away.
+- The push allows a wider adjustment around the line place and aims a little
+  closer to the opponent. It still checks body space, crossing and exposure.
 - Chasing restraint remains in force even here. The battle is finished by
   concentration, not by every fighter sprinting after a different runner.
 
-The transition is graded, not binary — it follows from how broken the enemy
-is, so a half-broken enemy produces a half-relaxed line rather than a mode
-flip.
+This is a local change of mode based on nearby numbers and how well formed
+the two sides are, not a separate army-wide finishing order.
 
 ## 33. Losing gracefully
 
-The symmetric case matters as much: when *our* side is breaking, fighters
-should contract toward each other. Lone fighters rejoin, fragments merge,
-spacing compresses, and the give-ground budget tightens — survival depends
-on mass. The design intent is that a losing group should visibly bunch up
-and fight back-to-back-ish (not literally — backs are never exposed — but
-in a tight knot of mutual support) rather than scattering into individual
-last stands.
+When *our* side breaks up, a separated fighter can rally toward friends
+unless a close threat requires an answer first. As positions change, the
+group picture can reconnect fragments and find a new local front. Under
+two-threat pressure, a route toward friends is favored if it improves
+coverage. The aim is mutual support rather than isolated last stands;
+there is no separate army-wide morale, wound rotation, or retreat policy
+described by this infantry group-fight design.
 
 ## 34. What the player should feel
 
@@ -781,8 +836,9 @@ intended shapes" cheaply and repeatedly, before any live test.
 
 **Regression scenarios.** Scripted situations — a rear approach on an
 engaged fighter, a 2v1 pinch, a line meeting a line, a baited fighter —
-assert specific designed behaviors. These are the executable form of this
-document: when the design changes, the scenarios change with it.
+check specific behaviors. Two additional checks cover an idle teammate
+releasing a swing alongside the player and a retreat keeping its original
+endpoint after the fighter has already moved.
 
 **Live play.** The final arbiter. The simulator cannot measure how the
 fight *feels*, and several important failures (the blind rear turn, the
@@ -791,65 +847,91 @@ only then reproduced in the simulator.
 
 ## 36. Current measured state
 
-The last live session before these changes showed fighters far too passive:
-most attacks that had been started were cancelled because the feet wanted to
-move, an outnumbered fighter paused for seconds after each swing, and quick
-switches almost never happened.
+**Controlled simulation.** Compared with the preceding good build in
+matched 45-second fights:
 
-After the changes, in the simulator over the same scenarios:
+- **8 against 8 line:** retreats longer than one meter fell from 36 to 0;
+  time in reach rose from 81% to 91%, and fighters abreast rose from 93% to 100%.
+- **20 against 20 scattered:** long retreats fell from 70 to 3; time in reach
+  held at 73% and fighters abreast rose from 96% to 97%. Swings fell slightly,
+  from 710 to 685. The average nearest enemy was one centimeter closer.
+- **24 against 24 scattered:** long retreats fell from 50 to 12. Very close
+  encounters, under 1.1 meters, rose from 0.9% to 1.4% of measured samples.
 
-- swings roughly 1.7 times as many in an 8 against 8 line and 2.4 times as
-  many in a scattered 20 against 20;
-- feints around three to five times as many, and fighters now fall for them;
-- landed quick switches up by about ten times in the large fights;
-- time in reach about level in the 8 against 8, and up in the 20 against 20;
-- a close enemy behind a fighter remains rare, at a few percent of the time.
+**Live arena, December 26.** The player confirmed that the random backward
+movement no longer appeared. This was a six-against-six run, not a matched
+before-and-after test. The log shows fighters stopping during ordinary
+give-ground windows. It also shows one defender travel about two meters
+while actively repositioning against two opponents. That is a separate
+pressure response, not a recurrence of the random retreat. Leave ordinary
+retreat and formation rules alone unless the original symptom returns.
 
-The simulator does not model damage or animation. **These changes have not yet
-been tried in the game.**
+The run shows allies releasing swings against opponents engaged with the
+player, but did not record an assignment through the new idle-assist rule.
+In the clearest case of a teammate standing by, his effective weapon reach
+was about 1.15 meters and the enemy was often 1.5 to 1.7 meters away.
+He later joined when the enemy turned to attack him. One 1.2-meter sample
+was near the release threshold; the rounded distance does not establish
+why the assist was declined. The simulation confirms the already-in-reach
+assist case; the live run shows the just-out-of-reach case is still open.
+
+Among 394 recorded attack cancellations, 205 were for reach, 119 for
+switching to an opening, 68 for incoming releases, and two for threat
+visibility. The run logged 67 temporary opening attempts, not 67 hits.
+These are counts of logged events, not rates for the whole fight. They
+support working on good attack opportunities, not simply starting more
+attacks or letting fighters strike farther.
+
+For a fair live comparison, repeat the same arena setup and weapons. Count
+matchups, attack starts, releases, and hits separately.
 
 ## 37. Known limitations and open problems
 
-The design is honest about what it does not yet do:
-
-- **Repositioning can be too cautious.** Because exposure vetoes are
-  absolute, a fighter in a crowded melee can find nearly every step vetoed
-  and freeze in place even when some movement would clearly help. The
-  design intends exposure as a cost to be weighed; the current tuning often
-  treats it as a wall. Rebalancing this is active work.
-- **Churn under crowding.** In dense battles the commitment system
-  redistributes more often than it should. Partly this is real — crowded
-  pictures genuinely change — and partly it is the stability rules being
-  thinner than the noise.
-- **Formation adherence versus opportunism is tuned conservatively.** The
-  line sometimes holds when a quick local collapse of the enemy would
-  reward aggression. The give-ground budget, the push thresholds, and the
-  line-fit grades are all knobs with known directions but unproven values.
-- **The player is a special case everywhere.** Threat orientation
-  thresholds, focus inference, approach estimation — all treat the human
-  differently from AI because humans move and feint differently. This is
-  correct and deliberate, but it means the design's behavior against
-  AI-only battles and against player-involved battles is not the same, and
-  both need separate validation.
-- **Terrain is thin.** Elevation, obstacles, and walls exist in the
-  movement layer (a fighter cannot step through a rock) but not in the
-  tactics: the line does not yet think about where the ground is good.
-- **Ranged enemies, cavalry, and mixed forces are outside the design's
-  current scope.** Everything here is infantry against infantry at melee
-  scale.
+- **Repeated two-threat repositioning can pull a fighter out of reach.**
+  A single step can be sensible while the sequence is not. Treat this
+  separately from the line stepping back and from rejoining a group.
+- **Nearby is not necessarily within weapon reach.** An idle short-weapon
+  ally can be close to a player fight without a valid swing. Conversely,
+  a fighter already in reach can still be busy defending or recovering.
+  These are different reasons for seeming passive.
+- **Crowding and opportunism.** Commitments can change too often in dense
+  fights, while the line can still miss a favorable local push. Tune neither
+  until the two-on-one cases are understood.
+- **The player is a special case.** Human intent is inferred from movement,
+  attention, and action; test player-assisted fights separately from AI-only
+  fights.
+- **Scope.** Terrain constrains individual steps but does not yet inform
+  where the line forms. Cavalry, ranged enemies, and mixed forces are outside
+  this infantry melee design.
 
 ## 38. The design in one paragraph
 
-Fighters perceive the battle as positions, motions, and intentions — their
-own and everyone else's — on a personal map that does not rotate when they
-do. They commit to opponents through rules that value stability, coverage,
-and the line's shape, and they hold those commitments through noise. They
-stand and move as a line: abreast, spaced, bending under pressure but
-never breaking unless the enemy breaks first. When threatened from two
-sides they abandon decorum and save themselves — stepping out of the
-pinch, watching both enemies, sliding toward friends. They attack only
-when the swing will not kill them, defend without forgetting who they are
-fighting, and give ground within a budget. And every one of these
-behaviors is a consequence of spatial reasoning about the actual fight —
-not of scripts, roles, or fixed patterns — because the design's founding
-principle is that everything must come from the map.
+Fighters read positions, motion, and intentions on a map that doesn't turn
+with them. They keep stable matchups and use the line to stand close enough
+to fight without crowding. Under pressure, they choose a step and a heading
+together, choosing survival over a slot. They prepare swings freely, guard
+without abandoning their matchup, and commit to the release only when reach
+and exposure allow it. The founding principle is that all these decisions
+come from the actual fight as each fighter sees it.
+
+## 39. Recommended next tests and design work
+
+- **Separate positioning failures from timing failures.** Repeat the same
+  two-on-one with a short weapon and a longer one, and with the ally already
+  in reach and just outside it. For each missed opportunity distinguish
+  no opponent, outside personal reach, line or route restriction, guarding
+  or recovering, and a readied attack whose release is unsafe.
+- **Sharpen the supported fighter's attack timing.** When the defender
+  guards against, winds up at, or recovers from attacking the teammate, the
+  supporting fighter should recognize whether there is a safe lane for a
+  quick strike, a hold, or a feint. Measure how soon each attacker releases
+  from a usable position. Keep defense available before release and do not
+  redirect a swing already in flight. If the ally cannot find a usable
+  position, test a short lane-safe step separately; do not shorten normal
+  spacing or extend weapon reach to manufacture a swing.
+- **Review the outnumbered defender separately, after supported attacks.**
+  If repeated pressure steps make the defender lose fighting range even
+  after both opponents are in view, compare holding, a lateral step, and
+  continued retreat in that specific situation. Keep the real escape for
+  an imminent flank or release. Do not reopen the fixed random retreat or
+  retune ordinary formation spacing to solve this case.

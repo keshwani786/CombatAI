@@ -17,7 +17,7 @@ namespace BattleBoard
             Vector2 toTarget = hasTarget ? target.Pos - f.Pos : Vector2.Zero;
             float pd = toTarget.Length();
             var aim = Pd(toTarget);
-            if (f.Combat.PlantsFeet && w.ById(f.Combat.AttackTarget) is Fighter swing && swing.Alive)
+            if (f.Combat.AimsSwing && w.ById(f.Combat.AttackTarget) is Fighter swing && swing.Alive)
                 return swing.Pos - f.Pos;
             Vector2 guard = GuardBearing(w, f);
             if (f.PressurePlan.Look.Length > 0.01f)
