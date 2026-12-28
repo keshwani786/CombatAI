@@ -1947,7 +1947,8 @@ namespace CombatAI
             if (hasTarget && pd <= reach)
             {
                 NmTrackRelease(victim);
-                if (!_managedPriorityMove && pd > 0.01f && station.Mode != ManagedBattleLine.Mode.Backing
+                if (!_managedPriorityMove && phase != "keep-up" && phase != "ease-back"
+                    && pd > 0.01f && station.Mode != ManagedBattleLine.Mode.Backing
                     && NmExchangeStep(order, victim, pos, pd, reach, repair: false, out var goal, out var move)
                     && (goal - station.FightPoint(self, contact, reach, reach * 0.8f)).Length <= 0.9f)
                 {

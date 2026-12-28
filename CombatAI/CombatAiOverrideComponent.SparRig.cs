@@ -622,11 +622,11 @@ namespace CombatAI
             // side-threat roll is already the worst-case path).
             bool isPrimary = _freeTargetActive
                 ? ThreatBearingDeg(threat) <= CombatAiState.FreeFrontalDeg
-                : rig
+                : rig || managed
                     ? (ReferenceEquals(threat, _rigPrimary) || _rigPrimary == null)
                     : (ReferenceEquals(threat, _duelTarget) || _duelTarget == null);
             Agent.MovementControlFlag flag;
-            if (managed ? side == 0 : isPrimary || side == 0)
+            if (isPrimary || side == 0)
             {
                 if ((rig || managed) && shield)
                 {

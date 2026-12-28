@@ -23,6 +23,9 @@ namespace CombatAI
         private const float GiveStep = 0.7f;
         private const float GiveBudget = 1.6f;
         private const float LoneRange = 2.6f;
+        // Keeping up with the shoulders: neighbour range, the depth gap that
+        // starts and ends a catch-up step, and how long a 2v1 overrides it.
+        private const float KeepRange = 3f, KeepStart = 0.45f, KeepStop = 0.2f, LongDouble = 1.5f;
 
         internal enum Mode { None, Line, Push, Backing, Exposed, Regroup }
 
@@ -31,9 +34,13 @@ namespace CombatAI
             public readonly Mode Mode;
             public readonly Point Slot, Forward, Threat;
             public readonly int Assigned;
+            // Signed depth to the shoulders beside this fighter: ahead of him
+            // (positive) or behind (negative). Zero when he has to fend for himself.
+            public readonly float Keep;
 
-            public Station(Mode mode, Point slot, Point forward, int assigned = -1, Point threat = default)
-            { Mode = mode; Slot = slot; Forward = forward; Assigned = assigned; Threat = threat; }
+            public Station(Mode mode, Point slot, Point forward, int assigned = -1, Point threat = default,
+                float keep = 0f)
+            { Mode = mode; Slot = slot; Forward = forward; Assigned = assigned; Threat = threat; Keep = keep; }
 
             public bool Active => Mode != Mode.None;
             public Point Lateral => new Point(-Forward.Y, Forward.X);
@@ -64,7 +71,7 @@ namespace CombatAI
         // standoff and a decaying heading drift. None of it changes the decision.
         internal struct Keeper
         {
-            private bool _moving, _seeded;
+            private bool _moving, _seeded, _keeping;
             private float _veer, _veerUntil, _lagUntil, _sway, _swayUntil;
             private Mode _mode;
             private uint _random;
@@ -82,14 +89,27 @@ namespace CombatAI
                 }
                 float standoff = ManagedGroupTactics.GroupStandoff(reach, station.Mode == Mode.Push);
                 Point goal = hasTarget ? station.FightPoint(position, target, reach, standoff) : station.Slot;
+                float gap = hasTarget ? (target - position).Length : float.MaxValue;
+                _keeping = (station.Mode == Mode.Line || station.Mode == Mode.Push)
+                    && gap <= reach * ManagedGroupTactics.GroupStartReach
+                    && Math.Abs(station.Keep) > (_keeping ? KeepStop : KeepStart);
+                if (_keeping)
+                {
+                    goal += station.Forward * (Point.Dot(position - goal, station.Forward)
+                        + Clamp(station.Keep, -0.7f, 0.7f));
+                    // Stay near fighting range of the own opponent, without crowding him.
+                    Point from = goal - target;
+                    goal = target + from.Unit * Clamp(from.Length, Math.Min(gap, reach * 0.85f),
+                        Math.Max(gap, reach * 1.25f));
+                }
                 Point delta = goal - position;
                 float distance = delta.Length;
                 pace = 0f;
                 phase = station.Mode == Mode.Backing ? "give-ground" : station.Mode == Mode.Exposed ? "turn-to-threat"
                     : station.Mode == Mode.Regroup ? "regroup" : station.Mode == Mode.Push ? "line-push" : "line-hold";
                 if (station.Mode == Mode.Exposed) { _moving = false; return default; }
-                bool outOfReach = hasTarget && (target - position).Length > reach * 0.95f;
-                if (now < _lagUntil || distance < (_moving || outOfReach ? 0.1f : 0.28f))
+                bool outOfReach = gap > reach * 0.95f && hasTarget;
+                if (now < _lagUntil || distance < (_moving || outOfReach || _keeping ? 0.1f : 0.28f))
                 {
                     _moving = false;
                     if (!readying || !hasTarget || now < _lagUntil || station.Mode != Mode.Line && station.Mode != Mode.Push)
@@ -102,6 +122,7 @@ namespace CombatAI
                 }
                 _moving = true;
                 if (station.Mode == Mode.Line) phase = "line-step";
+                if (_keeping) phase = station.Keep > 0f ? "keep-up" : "ease-back";
                 pace = station.Mode == Mode.Backing ? 0.75f
                     : station.Mode == Mode.Regroup ? (distance > 2f ? 1f : 0.7f)
                     : station.Mode == Mode.Exposed ? 0.85f
@@ -138,7 +159,7 @@ namespace CombatAI
         private sealed class Memory
         {
             public Point Forward, Position, Velocity, BackingFrom;
-            public float Pressure, BackingUntil, Given, SlotSide;
+            public float Pressure, BackingUntil, Given, SlotSide, Doubled;
             public bool Seen, HasSlot, LineOn, Shaken;
             public int Anchor = -1;
             public uint Random;
@@ -389,10 +410,48 @@ namespace CombatAI
                 }
                 Point slot = forward * depth + lateral * memory.SlotSide;
                 Mode mode = backing ? Mode.Backing : push ? Mode.Push : Mode.Line;
+                float keep = 0f;
+                if (FreeToKeepUp(u, memory, forward, units, hostile, dt, out float nearestFoe) && abreastOfLine[i])
+                {
+                    int mates = 0;
+                    for (int k = i - 1; k <= i + 1; k += 2)
+                    {
+                        if (k < 0 || k >= m || !abreastOfLine[k]
+                            || (line[k].Position - u.Position).Length > KeepRange) continue;
+                        keep += Depth(line[k]) - Depth(u);
+                        mates++;
+                    }
+                    if (mates > 0) keep /= mates;
+                    // Pushing up never means stepping into an enemy.
+                    if (keep > 0f) keep = Math.Min(keep, Math.Max(0f, nearestFoe - u.Reach * 0.85f));
+                }
                 if (TryExposed(u, target, forward, units, hostile, out Point threat))
                     _stations[u.Id] = new Station(Mode.Exposed, slot, forward, enemy.Id, threat);
-                else _stations[u.Id] = new Station(mode, slot, forward, enemy.Id);
+                else _stations[u.Id] = new Station(mode, slot, forward, enemy.Id, keep: keep);
             }
+        }
+
+        // The shoulders come first only while nobody is behind this fighter and
+        // he has not been fighting two at once for a while.
+        private bool FreeToKeepUp(Unit u, Memory memory, Point forward, List<Unit> units,
+            Func<int, int, bool> hostile, float dt, out float nearest)
+        {
+            nearest = float.MaxValue;
+            int onMe = 0;
+            bool behind = false;
+            foreach (Unit e in units)
+            {
+                if (!hostile(u.Team, e.Team)) continue;
+                Point offset = e.Position - u.Position;
+                float d = offset.Length;
+                nearest = Math.Min(nearest, d);
+                if (d > 2f * u.Reach || d < 0.01f) continue;
+                if (Point.Dot(offset / d, forward) < -0.25f) behind = true;
+                if (e.Target == u.Id && d <= 1.5f * u.Reach) onMe++;
+            }
+            memory.Doubled = onMe >= 2 ? Math.Min(LongDouble * 2f, memory.Doubled + dt)
+                : Math.Max(0f, memory.Doubled - dt);
+            return !behind && memory.Doubled < LongDouble;
         }
 
         // Warband's fallback: inverse-square local mass builds pressure and a bad
