@@ -2893,6 +2893,10 @@ namespace CombatAI
             bool managed = ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission);
             if (managed && (_duelState != DuelState.Approach || ManagedAttackVeto(_duelTarget, true) != null))
                 return;
+            Agent.MovementControlFlag managedDirection = managed
+                ? PickManagedAttackDir(_duelTarget, Agent.MovementControlFlag.None) : Agent.MovementControlFlag.None;
+            if (managed && managedDirection == Agent.MovementControlFlag.None)
+                return;
             // Defense-only test mode: never transition into an attack.
             if (CombatAiState.DefenseOnly)
                 return;
@@ -2976,6 +2980,7 @@ namespace CombatAI
                 _managedAttackStartedAt = _brainClock;
                 _managedAimUntil = 0f;
                 _managedReleaseTarget = null;
+                ResetManagedAttackAim();
             }
             LogAttackStart(kind);
             NoteAttackStarted(); // tempo budget for self-started attacks
@@ -2999,6 +3004,7 @@ namespace CombatAI
                 if (cd != Agent.MovementControlFlag.None)
                     _attackDir = cd;
             }
+            if (managed) _attackDir = PickManagedAttackDir(_duelTarget, _attackDir);
             _lastAttackDir = _attackDir;
             _feintPlanned = false;
             _feinted = false;
@@ -3094,6 +3100,12 @@ namespace CombatAI
 
         private Agent.MovementControlFlag PickDifferentAttackDir()
         {
+            if (ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission))
+            {
+                if (_managedRedirectDir != Agent.MovementControlFlag.None) return _managedRedirectDir;
+                var next = PickManagedAttackDir(_duelTarget, OppositeAttackDir(_attackDir), _attackDir);
+                return next != Agent.MovementControlFlag.None ? next : _attackDir;
+            }
             // Prefer the OPPOSITE side so the redirect swings the weapon across
             // the body -- a dramatic, readable feint. Falls back to any other
             // supported direction when the opposite isn't available (e.g. no
@@ -3220,6 +3232,8 @@ namespace CombatAI
         // the wielded weapon can't actually swing that line.
         private Agent.MovementControlFlag SteerSideAttackDir()
         {
+            if (ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission))
+                return Agent.MovementControlFlag.None; // Managed attack policy owns direction, not camera yaw.
             if (GroupCrowded())   // 4s: crowded gtnative -> up/down lines only
                 return Agent.MovementControlFlag.None;
             float bear = SteerTargetBearingRad();

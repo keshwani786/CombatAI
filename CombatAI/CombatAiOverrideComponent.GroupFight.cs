@@ -1050,6 +1050,8 @@ namespace CombatAI
                 return Vec2.DotProduct(view, to / distance) < 0.17f ? "turn" : null;
             }
             if (!releasing) return null;
+            if (_managedLateralRelease)
+                return ManagedAttackLineSafe(target, _attackDir, ManagedAttackWatch(), out _) ? null : "lateral-lane-or-watch";
             bool inViewCheck = _pressureContact.Distance <= 2f * reach
                 || (_pressureContact.Approaching && _pressureContact.Arrival <= 0.60f);
             if (!ManagedGroupTactics.GroupViewSafe(ToPoint(view), ToPoint(to),
@@ -1075,6 +1077,7 @@ namespace CombatAI
             if (!ManagedChargeTargeting.TryCancelUnreleasedAttack(Agent))
                 return false;
             ManagedAttackReset();
+            ResetManagedAttackAim();
             _managedReleaseTarget = null;
             EnterApproach(false);
             if (_managedExchangeLogs < 45 && _brainClock - _managedExchangeLogAt >= 0.6f)
@@ -1090,6 +1093,8 @@ namespace CombatAI
         {
             RefreshManagedReleaseRolls();
             Agent.ActionStage own = Agent.GetCurrentActionStage(1);
+            if (!ManagedSwingReleased && (_duelState == DuelState.Approach || _duelState == DuelState.Recover))
+                ResetManagedAttackAim();
             bool aligning = _managedAimUntil > 0f;
             if (aligning && own == Agent.ActionStage.AttackRelease)
             {
@@ -1131,11 +1136,14 @@ namespace CombatAI
                             ManagedChargeTargeting.TryCancelUnreleasedAttack(Agent);
                         if (_duelState != DuelState.Recover) EnterApproach(false);
                         ManagedAttackReset();
+                        ResetManagedAttackAim();
                     }
                     return flags;
                 }
                 // Baseline release gating, without the deadline that discarded
                 // loaded swings. FeintCancel/FeintReady are left untouched.
+                if (own != Agent.ActionStage.AttackRelease && !PrepareManagedAttackRelease(out var prepared))
+                    return prepared;
                 if (own != Agent.ActionStage.AttackRelease && ManagedAttackVeto(_duelTarget, false, true) != null)
                 {
                     _duelState = DuelState.Windup;
@@ -1163,14 +1171,155 @@ namespace CombatAI
                     return guard;
                 }
             }
+            if (aligning && own != Agent.ActionStage.AttackRelease && !PrepareManagedAttackRelease(out var preparedAlignment))
+                return preparedAlignment;
             if (ManagedAttackVeto(_managedReleaseTarget, false, true) != null)
                 return _attackDir;
-            Vec2 aim = CombatLive(_managedReleaseTarget)
-                ? FlatUnit(_managedReleaseTarget.Position.AsVec2 - Agent.Position.AsVec2) : Vec2.Zero;
-            if (Vec2.DotProduct(FlatUnit(ViewFacingOf(Agent)), aim) < ManagedGroupTactics.GroupReleaseAimDot)
+            if (!CombatLive(_managedReleaseTarget) || !ManagedAttackReleaseAligned(_managedReleaseTarget))
                 return _attackDir;
+            if (_managedLateralRelease) _managedReleaseLook = FlatUnit(ViewFacingOf(Agent));
+            LogManagedAttackPolicy("release-input");
             ManagedAttackReset();
             return Agent.MovementControlFlag.None;
+        }
+
+        private bool _managedLateralRelease;
+        private Vec2 _managedReleaseLook;
+        private Agent.MovementControlFlag _managedRedirectDir;
+        private int _managedAttackPolicyLogs;
+        private const float LateralAttackDot = 0.258819f; // 75 degrees, inside the spar side-attack cone.
+        private const float DirectAttackDot = 0.9f;
+
+        private void ResetManagedAttackAim()
+        {
+            _managedLateralRelease = false;
+            _managedReleaseLook = Vec2.Zero;
+            _managedRedirectDir = Agent.MovementControlFlag.None;
+        }
+
+        private Vec2 ManagedAttackWatch()
+        {
+            // Read the existing group-facing policy without the release override.
+            Vec2 watch = FlatUnit(ManagedCombatFacing(useRelease: false));
+            return watch.LengthSquared > 0.0001f ? watch : FlatUnit(ViewFacingOf(Agent));
+        }
+
+        private bool ManagedAttackLaneSafe(Agent.MovementControlFlag direction, Vec2 heading)
+        {
+            if (!_localGroundActive) return false; // No ally observations: do not guess a clear swing lane.
+            bool left = direction == Agent.MovementControlFlag.AttackLeft;
+            bool right = direction == Agent.MovementControlFlag.AttackRight;
+            float reach = MeleeReach();
+            foreach (var body in _groundMap.Local.Occupants)
+            {
+                if (body.Hostile || MathF.Abs(body.Height - Agent.Position.z) > LocalFootMap.FloorTolerance)
+                    continue;
+                Vec2 offset = FromPoint(body.Position) - Agent.Position.AsVec2;
+                float distance = offset.Length;
+                if (distance < 0.01f || distance > reach + 0.3f) continue;
+                float along = Vec2.DotProduct(heading, offset);
+                float across = heading.x * offset.y - heading.y * offset.x;
+                // A friendly directly between weapon and opponent obstructs
+                // every line; a shoulder neighbour obstructs only its own sweep.
+                if (along > 0f && MathF.Abs(across) < 0.55f) return false;
+                if (along >= -0.5f * distance && (left && across > 0f || right && across < 0f))
+                    return false;
+            }
+            return true;
+        }
+
+        private bool ManagedAttackLineSafe(Agent target, Agent.MovementControlFlag direction, Vec2 watch, out bool lateral)
+        {
+            lateral = false;
+            if (!CombatLive(target) || !IsDirectionSupported(direction)) return false;
+            Vec2 aim = FlatUnit(target.Position.AsVec2 - Agent.Position.AsVec2);
+            float dot = Vec2.DotProduct(watch, aim);
+            bool side = direction == Agent.MovementControlFlag.AttackLeft || direction == Agent.MovementControlFlag.AttackRight;
+            if (dot < DirectAttackDot)
+            {
+                if (!side || dot < LateralAttackDot || !CombatAiState.NativeSteer || !NativeSteerOverride.Armed) return false;
+                float cross = watch.x * aim.y - watch.y * aim.x;
+                if (cross > 0f && direction != Agent.MovementControlFlag.AttackLeft
+                    || cross < 0f && direction != Agent.MovementControlFlag.AttackRight)
+                    return false;
+                lateral = true;
+            }
+            Vec2 releaseLook = lateral ? watch : aim;
+            bool checksPressure = _pressureContact.Distance <= 2f * MeleeReach()
+                || _pressureContact.Approaching && _pressureContact.Arrival <= 0.60f;
+            Vec2 pressure = checksPressure ? FlatUnit(ManagedPressureOffset()) : Vec2.Zero;
+            if (pressure.LengthSquared > 0.0001f
+                && (Vec2.DotProduct(watch, pressure) < 0.17f || Vec2.DotProduct(releaseLook, pressure) < 0.17f))
+                return false;
+            if (_localGroundActive && _groundMap.Local.ReleaseExposure(ToPoint(Agent.Position.AsVec2), target.Index,
+                ToPoint(Agent.Position.AsVec2 + releaseLook), MeleeReach()) > 0.24f)
+                return false;
+            return ManagedAttackLaneSafe(direction, releaseLook);
+        }
+
+        private Agent.MovementControlFlag PickManagedAttackDir(Agent target, Agent.MovementControlFlag preferred,
+            Agent.MovementControlFlag exclude = Agent.MovementControlFlag.None)
+        {
+            Vec2 watch = ManagedAttackWatch();
+            if (preferred != exclude && ManagedAttackLineSafe(target, preferred, watch, out _))
+                return preferred;
+            // Keep weapon variety when square. Off-axis, only the matching
+            // lateral line passes; blocked shoulders naturally leave Up/Down.
+            foreach (var direction in AttackDirs)
+                if (direction != exclude && ManagedAttackLineSafe(target, direction, watch, out _))
+                    return direction;
+            return Agent.MovementControlFlag.None;
+        }
+
+        private bool PrepareManagedAttackRelease(out Agent.MovementControlFlag flags)
+        {
+            flags = _attackDir;
+            Agent target = CombatLive(_duelTarget) ? _duelTarget : _forcedDuelTarget;
+            Vec2 watch = ManagedAttackWatch();
+            if (ManagedAttackLineSafe(target, _attackDir, watch, out bool lateral))
+            {
+                _managedLateralRelease = lateral;
+                _managedReleaseLook = Vec2.Zero;
+                return true;
+            }
+            var next = PickManagedAttackDir(target, _attackDir);
+            if (next != Agent.MovementControlFlag.None && !GroupNoFeint)
+            {
+                // A readied weapon changes line only through the proven
+                // attack|block feint, never by silently swapping a loaded flag.
+                _managedAimUntil = 0f;
+                _managedRedirectDir = next;
+                EnterFeintCancel(first: false);
+                _managedRedirectDir = Agent.MovementControlFlag.None;
+                flags = _attackDir | Agent.GetDefendMovementFlag();
+                LogManagedAttackPolicy("redirect");
+            }
+            else
+            {
+                bool cancelled = CancelManagedReady("unsafe-attack-lane-or-watch");
+                flags = cancelled ? Agent.MovementControlFlag.None : _attackDir;
+                LogManagedAttackPolicy(cancelled ? "defer" : "cancel-pending");
+            }
+            return false;
+        }
+
+        private bool ManagedAttackReleaseAligned(Agent target)
+        {
+            Vec2 view = FlatUnit(ViewFacingOf(Agent));
+            if (!_managedLateralRelease)
+            {
+                Vec2 aim = FlatUnit(target.Position.AsVec2 - Agent.Position.AsVec2);
+                return Vec2.DotProduct(view, aim) >= DirectAttackDot && ManagedAttackLaneSafe(_attackDir, view);
+            }
+            return Vec2.DotProduct(view, ManagedAttackWatch()) >= DirectAttackDot
+                && ManagedAttackLineSafe(target, _attackDir, view, out _);
+        }
+
+        private void LogManagedAttackPolicy(string decision)
+        {
+            if (_managedAttackPolicyLogs++ >= 160) return;
+            CombatAiLog.Log($"[GATTACK-POLICY] #{Agent.Index} {decision} dir={_attackDir} " +
+                $"mode={(_managedLateralRelease ? "free-lateral" : "direct")} target=#{_duelTarget?.Index ?? -1}");
         }
 
         private int _managedExchangeStateLogs;
@@ -2018,12 +2167,14 @@ namespace CombatAI
             return MarchAvoid(to / d, speed, d);
         }
 
-        private Vec2 ManagedCombatFacing()
+        private Vec2 ManagedCombatFacing(bool useRelease = true)
         {
             Vec2 pos = Agent.Position.AsVec2;
             Agent target = CommitmentActionInFlight && CombatLive(_forcedDuelTarget)
                 ? _forcedDuelTarget : _gfPair;
-            if (ManagedReleaseFacing)
+            if (useRelease && ManagedReleaseFacing && _managedLateralRelease && _managedReleaseLook.LengthSquared > 0.0001f)
+                return _managedReleaseLook;
+            if (useRelease && ManagedReleaseFacing && !_managedLateralRelease)
             {
                 Agent releasingAt = CombatLive(_managedReleaseTarget) ? _managedReleaseTarget : target;
                 if (CombatLive(releasingAt)) return FlatUnit(releasingAt.Position.AsVec2 - pos);

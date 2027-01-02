@@ -2,31 +2,27 @@
 
 ## How to read this document
 
-This is the full design of the group combat system: what fighters perceive,
-how they choose targets, how the line forms and moves, how individuals move
-and look, how they attack and defend, and what is known to work or not work.
-It is written at the design level — the reasoning and the rules, with the
-tuning values that shape behavior. It is the single reference document; older
-design notes are historical background.
+This is the design reference for group perception, targeting, formation,
+movement, facing, attack and defense. It explains the rules, tuning and
+known limitations; older design notes are historical background.
 
-**Installed build: cd70adb2.** This retains the tested 8523f2fd frontline
-and approved permanent targeting handoff, restores the proven group attack
-FSM, and narrowly fixes abandonment and 80% managed melee defense. The
-05a3638f temporary quick-switch step-in was tested in ai165, rejected
-and removed. Ordinary formation movement is not retuned. Ready, hold and
-feint keep free movement and facing until release. The DLL is deployed in
-Modules/BCCrBridge, not a standalone CombatAI module.
+**Installed build: ed2732de (not live-tested).** The tested 8523f2fd
+frontline, approved targeting handoff and proven attack FSM remain.
+The new changes regulate attack directions against ally lanes and threat
+coverage, with a minimal free-lateral release handoff. Deployment is
+Modules/BCCrBridge. The rejected 05a3638f step-in remains absent.
 
-**Reference refreshed: January 1, 2027.** Parts III and VI distinguish
-permanent target ownership from the target of a loaded swing, and describe
-when that swing may be interrupted. Part VIII records current regression
-checks and simulator observations, separately from live evidence.
+**Reference refreshed: January 1, 2027.** Parts III and VI describe targets
+and attack regulation; Part VIII separates checks from live evidence.
 
-**Correction scope.** The pending-release FSM rewrite in 507c9c7b was
-rejected after live testing. The working windup, hold, feint, release and
-recovery code is restored verbatim. Movement, facing, targeting and the
-simulator source are untouched by this correction. Intent labels must not
-be counted as user-visible feints.
+**Verified checkpoint.** cd70adb2 / ai167 fixes visible feints,
+MasterStrike and blocking, confirmed by the user. Local commit 51a6102
+preserves that state. New changes remain uncommitted; nothing was pushed.
+
+**Scope.** Core attack states stay verbatim; the rejected 507c9c7b FSM
+rewrite is not restored. Movement, targeting, threat algorithms and
+simulator source are untouched. Only the necessary release-mode handoff
+supports lateral attacks. Intent labels are not proof of visible feints.
 
 The one-sentence summary: **a group of fighters should behave like a group —
 perceive the fight as a group, spread across the enemy as a group, move as a
@@ -661,10 +657,11 @@ toward a threat while continuing a lateral step. A committed opponent does
 not lock the fighter's view on them. The intended heading normally follows
 these priorities:
 
-1. **When aligning for release or releasing**, the existing release-facing
-   path aims at the opponent selected for that swing. Ready, hold and feint
-   retain the baseline free-attention behavior. The attack/defense
-   correction does not replace the facing policy.
+1. **When aligning for a direct release**, the existing release-facing
+   path aims at the opponent selected for that swing. A free-lateral
+   release instead keeps the existing group-watch policy during alignment,
+   then holds its actual heading from release input through the swing.
+   Ready, hold and feint retain the baseline free-attention behavior.
 2. **When guarding or defending**, the fighter looks at the attacker — and
    here the one deliberate facing exception exists: the guard direction is
    *blended* with the joint threat-coverage direction. The fighter turns
@@ -770,7 +767,9 @@ weapon actually swinging matters.
   The fighter can wait as far out as about 160% of reach, not swing from
   there. Planner changes, quick-switch offers, turns, and elapsed ready
   or aim time do not reset the attack. Actual defensive input can interrupt
-  it. When its opponent leaves release reach, a nearby enemy within about
+  it. The new policy may also cancel an unsafe attack when no supported
+  safe direction can preserve threat coverage. When its opponent leaves
+  release reach, a nearby enemy within about
   105% of reach can receive the same loaded swing without a new windup or a
   permanent matrix handoff. Without an alternative, a small closing gap
   may stay loaded; if the opponent is lost beyond that gap, cancel safely.
@@ -783,6 +782,25 @@ weapon actually swinging matters.
   There is no ready or aim timeout forcing a reset. This is not a
   forced unsafe release. Engine hit reactions and an attack direction
   that never physically readied can still require recovery.
+
+**Weapon line serves the group watch.** Attack direction is chosen from
+the wielded weapon's supported lines and rechecked before release. A
+nearby shoulder ally excludes the lateral sweep on that side; allies on
+both sides favor overhead or thrust. An ally in the forward strike
+corridor can obstruct every line. A safe original choice keeps normal
+weapon variety. These lane checks use the existing local occupancy map,
+not a new movement or threat model.
+
+If direct aim departs by more than about 26 degrees from the existing
+group watch, a matching left/right swing can preserve that watch with a
+target up to 75 degrees off-axis. Up/down still require safe direct aim.
+Both modes use existing pressure visibility and exposure checks.
+Lateral mode requires the existing native steering hook. A loaded unsafe
+line redirects through the proven attack-plus-block feint sequence when
+possible; otherwise it cancels and waits for ordinary positioning to
+improve. Defense takes priority, and an actual swing in release is never
+redirected. The angular and ally-lane bounds are conservative initial
+geometry, not measured native collision guarantees.
 
 **What the neighbours are doing sets the temper.** An opening nearby means
 press: the pause before the next attack shrinks. Two or more swings loaded at
@@ -957,7 +975,9 @@ Defense uses the shared 80%
 policy with one cached decision per incoming release. No temporary
 step-in is introduced.
 Weapon animation, shield contact, navmesh, gait and collision physics
-remain engine-specific approximations on the board. BattleBoard's timed
+remain engine-specific approximations on the board. BattleBoard does not
+simulate the new lateral/vertical weapon-line or release-heading policy.
+Production-branch checks cover those decisions separately. Its timed
 fake and aim stages are not the game's FeintCancel/FeintReady/release
 alignment implementation. This correction deliberately leaves the board's
 movement and facing source alone; runtime regression checks cover the
@@ -970,12 +990,22 @@ only then reproduced in the simulator.
 
 ## 36. Current measured state
 
-**Current verification, January 1 (cd70adb2).** The installed DLL/PDB and
+**Current verification, January 1 (ed2732de).** The installed DLL/PDB and
 module registration were checked in Modules/BCCrBridge. Production
 exchange/counter checks pass, including verbatim baseline attack-state
 comparison. BattleBoard exchange and footwork checks pass; its 4,096
 defense samples selected 3,289 answers (80.3%). None establishes actual
-animation or successful contact rates. This correction is not yet live-tested.
+animation or successful contact rates. Tests additionally cover ally lanes,
+weapon support, off-axis lateral geometry, real redirect input, safe
+deferral, defense priority and no cancellation during release.
+This new attack regulation is not yet live-tested.
+
+**Verified live checkpoint, ai167 (cd70adb2).** The user confirms visible
+feints, MasterStrike and blocking are fixed. The log records 2 MasterStrike
+and 8 Clinch activations. Capped logs contain 315 passing defense decisions
+and 85 misses; HIT-US includes 19 Blocked and 6 Parried results.
+Local-only checkpoint 51a6102 preserves that source before the new attack
+changes. Logged samples are not a full-fight block-success rate.
 
 **Evidence from ai166 (507c9c7b).** The user reported no visible feints
 and no MasterStrikes. Feint intent/re-ready labels are not proof against
@@ -1113,11 +1143,7 @@ swing. Change one thing at a time.
    not merely that they move sideways. Do not store a lasting shift or
    force a regroup while engaged.
 
-4. **Validate nearby openings and retained initiative.** Follow the same
-   quick-switch candidate from offer to release. Verify live that the
-   implemented initiative fix preserves the readied swing unless actual
-   defense or losing reachable opponents requires cancelling it.
-   Then test a second attacker in a two-on-one: when already in reach,
-   does he release before the defender recovers from facing his teammate?
-   Test a just-out-of-reach ally separately as a footwork problem, not a
-   reason to increase aggression or extend weapon reach.
+4. **Validate openings and initiative.** Track quick-switch offers through
+   release. Only defense, lost reach or unsafe attack geometry may cancel
+   a load. Test the in-reach second attacker's release timing; treat an
+   out-of-reach ally as a footwork problem, not a reason to extend reach.

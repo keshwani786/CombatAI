@@ -82,7 +82,8 @@ many produced an in-range unguarded release (a proxy for an in-game hit).
 `ManagedGroupTactics.cs`, `ManagedGroupCoordination.cs`, `ManagedBattleLine.cs`
 and `FootMovement.cs` are linked from the mod. Candidate construction mirrors `ManagedChargeTargeting.BuildSnapshot` (grades,
 lead/projected distance, crossing pairs, pressured-ally, lone, flank).
-The current runtime is `cd70adb2`: the tested `8523f2fd` frontline plus
+The verified runtime checkpoint is `cd70adb2` / local commit `51a6102`:
+the tested `8523f2fd` frontline plus
 the covered-opponent handoff, original attack FSM, narrow abandonment
 fixes and 80% managed defense. The `507c9c7b` FSM rewrite was rejected.
 Player focus feeds the same
@@ -111,6 +112,10 @@ retuned for the ai166 correction. `python tools/check_managed_combat.py`
 (from the repo root) separately executes production exchange/counter
 branches with engine stand-ins and verifies the good attack states verbatim.
 Neither test substitutes for the user's visible-feint/MasterStrike playtest.
+Installed `ed2732de` additionally regulates weapon lines against the group
+watch and nearby ally lanes, with a free-lateral release-heading handoff.
+That policy is exercised by the production-branch check, not this board's
+timed-fake adapter; the simulator movement/facing sources were not changed.
 
 Both runtimes use the same short-step policy: press during a recovery or
 retreat, give ground against a close visible windup, and use the outside
