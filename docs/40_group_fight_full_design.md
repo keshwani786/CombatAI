@@ -6,18 +6,19 @@ This is the design reference for group perception, targeting, formation,
 movement, facing, attack and defense. It explains the rules, tuning and
 known limitations; older design notes are historical background.
 
-**Installed build: ed2732de (not live-tested).** The tested 8523f2fd
+**Installed build: ed2732de (logged in ai168).** The tested 8523f2fd
 frontline, approved targeting handoff and proven attack FSM remain.
 The new changes regulate attack directions against ally lanes and threat
 coverage, with a minimal free-lateral release handoff. Deployment is
 Modules/BCCrBridge. The rejected 05a3638f step-in remains absent.
 
-**Reference refreshed: January 1, 2027.** Parts III and VI describe targets
-and attack regulation; Part VIII separates checks from live evidence.
+**Reference refreshed: January 1, 2027.** Part VIII reviews the newest log,
+quick-switch limitations and proposed frontline improvements.
 
 **Verified checkpoint.** cd70adb2 / ai167 fixes visible feints,
 MasterStrike and blocking, confirmed by the user. Local commit 51a6102
-preserves that state. New changes remain uncommitted; nothing was pushed.
+preserves that state. GitHub checkpoints 329f340 and ca9fed7 now publish
+the verified fixes and attack regulation; new geometry is not user-verified.
 
 **Scope.** Core attack states stay verbatim; the rejected 507c9c7b FSM
 rewrite is not restored. Movement, targeting, threat algorithms and
@@ -998,7 +999,36 @@ defense samples selected 3,289 answers (80.3%). None establishes actual
 animation or successful contact rates. Tests additionally cover ally lanes,
 weapon support, off-axis lateral geometry, real redirect input, safe
 deferral, defense priority and no cancellation during release.
-This new attack regulation is not yet live-tested.
+The new attack regulation is exercised in ai168; its inputs are logged,
+but native weapon contact and visual quality are not yet user-confirmed.
+
+**Newest live evidence, ai168 (ed2732de).** Two arena rounds contain three
+managed AI plus the player, not a ten-fighter field line. They record 104
+published temporary switches: 17 recorded melee hits, 34 endings marked
+swung without a recorded temporary hit, 46 threat-or-frontage endings and
+7 expirations. Twenty-two of the 46 generic aborts happen about one
+planner tick after publication, roughly 0.3 seconds. These are short-lived
+visits, not proof that their safety cancellation was unnecessary.
+
+Eighty visits switch away from the player; thirteen switch toward the
+player and eleven are other AI combinations. Two toward-player visits
+record hits. A shield aimed at the primary fighter creates an incentive
+for that fighter to switch away, not a guarantee that the player is an
+open target for another fighter. The capped attack-policy samples contain
+72 free-lateral and 646 direct release inputs, 170 deferrals and 72
+redirect decisions; these are inputs/intent, not confirmed hits or feints.
+
+**Quick-switch bottlenecks.** Publication requires an unloaded Approach
+state and an already-reachable safe alternate, as well as coverage,
+claims, line, cooldown and defense checks. The old direct-aim temporary
+admission check does not yet share the new lateral release-feasibility
+query. Conversely, admission can publish before the new weapon-line
+policy later defers it; four such capped deferrals occur across three
+active visits. The generic threat-or-frontage label does not identify
+which retention condition failed. Neither the legacy GSW strike-range
+gate nor the disabled FSM switch-demand counter ranks those failures.
+Detailed evidence and line references are in the companion ai168
+quick-switch review.
 
 **Verified live checkpoint, ai167 (cd70adb2).** The user confirms visible
 feints, MasterStrike and blocking are fixed. The log records 2 MasterStrike
@@ -1112,38 +1142,50 @@ come from the actual fight as each fighter sees it.
 
 ## 39. Priorities for the next frontline improvements
 
-These are proposed tests and changes, not features of the current build.
-Keep the tested build as the reference. Preserve ordinary spacing, the
-verified block behavior, defense before release, and movement through the
-swing. Change one thing at a time.
+These are recommendations from ai168, not implemented changes. Keep the
+known-good frontline and user-verified feint/block/counter behavior as
+references. Improve useful safe contact, not just a straighter line or a
+larger switch counter. Do not revive the rejected step-in or rewrite the
+core FSM.
 
-1. **Keep shoulder steps within fighting reach.** If a fighter can already
-   strike his opponent, shorten or skip a formation step that would take
-   that swing away. If he is already out of reach, closing on his own
-   opponent comes before leveling with a neighbor. Defense and urgent
-   footwork take priority in either case. Start here: compare the same
-   shove, rear pass, and sustained two-on-one against the baseline.
-   Record the player position, which neighbor prompted the step, actual
-   movement, strike reach, and rear coverage. Keep the change only if the
-   line still adjusts without losing usable swings or exposing backs.
+1. **Explain the quick-switch funnel first.** Log bounded candidate
+   reasons and persistent totals: held attack, cooldown, exposure, claims,
+   pursuit, reach, view, line fit, actual defense and supported safe
+   weapon line. Split threat-or-frontage into its actual retention
+   conditions. Follow each visit from offer to publication, quick input,
+   engine release, collision and return. The 22 one-pass aborts justify
+   this audit; they do not justify disabling safety checks.
 
-2. **Keep a rear threat local.** Record the player's movement alongside
-   fighters' facing, steps, and matchup changes. Let fighters actually
-   threatened turn or peel; their neighbors should keep fighting the
-   main front if it is still safe. If someone gets drawn away, look for
-   a safe moment to reconnect rather than ordering him out of an active
-   exchange. Check who responds and who stays on the front, not just how
-   straight the line looks.
+2. **Use one safe-attack feasibility query.** Temporary admission and
+   release should agree about the new lateral/vertical policy. A matching
+   lateral strike may preserve threat coverage where the older direct-aim
+   query rejects it. Equally, do not publish a visit if every supported
+   weapon line is obstructed. Keep the existing reach, ally, claim, line
+   and defense protections. This is a small compatibility improvement,
+   not permission to chase or enlarge combat reach.
 
-3. **Give a trapped line a short way out.** When several neighbors are
-   genuinely blocked by the same obstacle, test one small shared step
-   toward open ground. Each fighter still checks bodies, threats, and
-   reach. Stop the shift as soon as the line is clear. Success means the
-   line clears the obstacle and fighters can still attack and defend,
-   not merely that they move sideways. Do not store a lasting shift or
-   force a regroup while engaged.
+3. **Prefer openings that last through a quick windup.** Audit the saved
+   primary versus the published temporary opponent when retention is
+   reassessed. Check relative motion and estimated safe release time,
+   rather than accepting a single close sample. One logged candidate
+   moves from about 1.2 m to 1.9 m relative range in one planner tick.
+   Audit swung bookkeeping against actual engine release, not merely
+   elapsed time from publication. Never enforce a minimum visit that
+   suppresses real defense or forces an unsafe strike.
 
-4. **Validate openings and initiative.** Track quick-switch offers through
-   release. Only defense, lost reach or unsafe attack geometry may cancel
-   a load. Test the in-reach second attacker's release timing; treat an
-   out-of-reach ally as a footwork problem, not a reason to extend reach.
+4. **Preserve fighting contact while correcting the line.** In a separate
+   future movement experiment, compare shoulder/formation steps against
+   holding an already-fightable position. Favor safe corrections that
+   keep the target in striking reach and retain nearby support. Keep rear
+   threats local: only directly threatened fighters peel, while safe
+   neighbors continue the main front. Distinguish actual terrain blockage
+   from combat ownership or a deliberately held position before adding
+   shared escapes. Avoid whole-line chasing and repeated retreat.
+
+5. **Prove the improvement beyond the arena.** Compare controlled 2v2 and
+   2v1, 8v8 scatter, uneven 6v3, and wall/shove/rear-pass cases. Measure safe
+   time in reach, loading-to-release delay, switch survival, confirmed
+   contact, rear exposure, ally distance and retreat accumulation. The
+   newest file contains only two four-fighter arena rounds, and the board
+   does not model the new native weapon-contact geometry. Keep any movement
+   change only if field cohesion and fighting contact both improve.

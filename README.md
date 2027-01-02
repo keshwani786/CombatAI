@@ -18,7 +18,9 @@ to strike instead of piling onto the nearest enemy.
   mistime a block against a hold.
 - **Defense before release.** A fighter can drop a readied attack to block.
   Once the swing is released, they finish it rather than steering it onto a
-  different enemy.
+  different enemy. A loaded attack is not discarded for a planner offer,
+  a timer or an ordinary turn. Actual defense, loss of every reachable
+  opponent, or an unsafe weapon line/watch can interrupt it before release.
 
 ## Targeting and free look
 
@@ -28,7 +30,9 @@ to strike instead of piling onto the nearest enemy.
 - **Free look, no fixed target camera.** Choosing an opponent doesn't force
   a fighter to stare at them. They can strafe while watching a second threat
   or turn to block an incoming strike without changing targets. They aim at
-  the opponent when it's time to release the swing.
+  the opponent for a direct release; a safe matching lateral swing can
+  keep the threat-aware heading instead. Nearby allies rule out unsafe
+  swing lanes rather than forcing a strike through a teammate.
 - **Quick target switches.** If the current opponent covers the attack and a
   nearby enemy leaves a safe opening, a fighter can switch for one quick swing
   and return. Teammates still count the original opponent as covered during
@@ -60,6 +64,18 @@ against two**.
 
 This repository is shared for review and design discussion. It does not
 include a standalone installable module. See the [license](LICENSE).
+
+## Current Design And Evidence
+
+- [Full design](docs/40_group_fight_full_design.md) and
+  [design PDF](docs/CombatAI_Group_Fight_Design.pdf).
+- [ai168 quick-switch review and next frontline priorities](docs/41_ai168_quick_switch_review.md).
+- Current runtime snapshot: `ed2732de`. The two arena rounds record 104
+  temporary switches and 17 confirmed temporary melee-hit events. This is
+  not an overall hit rate or a field-scale validation.
+- The review proposes better veto diagnostics, a shared safe-attack
+  feasibility query, and controlled frontline tests. It does not implement
+  new movement or targeting changes.
 
 Thanks to shortjake, the Arena Overhaul / ArenaOverhaulRedux and MasterStrikes
 authors, and the EasyHook, Harmony, and MCM projects.
