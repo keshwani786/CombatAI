@@ -9,10 +9,24 @@ It is written at the design level — the reasoning and the rules, with the
 tuning values that shape behavior. It is the single reference document; older
 design notes are historical background.
 
-**Build reference: December 26, 2026.** This describes the installed managed
-infantry group-fight build, including bounded give-ground and one nearby
-player-assist matchup. Live observations and proposed next changes are kept
-separate from the rules already in the build.
+**Installed build: cd70adb2.** This retains the tested 8523f2fd frontline
+and approved permanent targeting handoff, restores the proven group attack
+FSM, and narrowly fixes abandonment and 80% managed melee defense. The
+05a3638f temporary quick-switch step-in was tested in ai165, rejected
+and removed. Ordinary formation movement is not retuned. Ready, hold and
+feint keep free movement and facing until release. The DLL is deployed in
+Modules/BCCrBridge, not a standalone CombatAI module.
+
+**Reference refreshed: January 1, 2027.** Parts III and VI distinguish
+permanent target ownership from the target of a loaded swing, and describe
+when that swing may be interrupted. Part VIII records current regression
+checks and simulator observations, separately from live evidence.
+
+**Correction scope.** The pending-release FSM rewrite in 507c9c7b was
+rejected after live testing. The working windup, hold, feint, release and
+recovery code is restored verbatim. Movement, facing, targeting and the
+simulator source are untouched by this correction. Intent labels must not
+be counted as user-visible feints.
 
 The one-sentence summary: **a group of fighters should behave like a group —
 perceive the fight as a group, spread across the enemy as a group, move as a
@@ -54,8 +68,8 @@ enemy front rather than clustering on one part of it.
 
 **Fighting in formation.** Fighters fight from the line, not instead of it.
 If a target cannot be reached from where the fighter stands, the first answer
-is to shift along the line — and the neighbors shift with him so the line
-moves as a piece. Small deviations are fine; the fighter should prefer to
+is to find a workable position near the line. Neighbors can adjust their own
+depth when safe; they do not copy every step. Small deviations are fine; the fighter should prefer to
 pull his opponent into a position where the fight can happen without breaking
 the line. A fighter never abandons a formed line just to chase someone
 isolated. When two fighters share one opponent, that pressure should happen
@@ -109,6 +123,11 @@ moments. Between group snapshots, fighters still update local decisions
 using live positions and action states. A new threat can change a guard,
 heading, or step without waiting for a new target assignment.
 
+This is the managed foot-melee path for Group Fight in the arena and eligible
+infantry on Charge orders in battle. Disabling the override stops the current
+mode; starting a fresh arena Group Fight restores managed targeting by default.
+The current live observations here are from the arena, not a field battle.
+
 **The player is part of the picture.** A human player does not publish an
 intention, so the system infers one. Enemies within about six meters of the
 player are scored by how closely the player's view aligns with them, with
@@ -118,9 +137,10 @@ the inferred focus requires the new alignment to hold for a fraction of a
 second and to clearly beat the old one — a quick glance does not count, but a
 sustained look does. A brief look away is forgiven for about a second.
 
-This one inference feeds both sides: the enemy being looked at knows someone
-is coming for him, and the player's teammates treat that enemy as already
-covered, so they do not pile onto the player's fight. It is deliberately easy
+This inference feeds both sides: it helps an enemy notice the player as a
+potential threat, and the player's teammates initially count the enemy as
+claimed. A nearby unmatched teammate can still join under the assist rule.
+The inference is deliberately easy
 to defeat — the player simply looks elsewhere — because it is an estimate,
 not a lock.
 
@@ -311,8 +331,9 @@ better option appeared. Several mechanisms prevent that:
 
 - **An action can reserve a matchup.** A swing already released is not
   redirected. A held attack or active guard can defer a switch; a ready
-  attack can still be cancelled into defense or dropped for an eligible
-  quick opening. Keeping the target is not the same as forcing the swing.
+  attack can be interrupted for actual defense, but is not discarded for
+  a planner change or quick-switch offer. Keeping the target is not the
+  same as forcing the swing.
 - **Melee stickiness.** Once actually engaged with an opponent at close
   range, the fighter keeps him unless a higher-tier rule fires. Marginal
   alternatives do not pull a fighter out of a fight he is in.
@@ -335,16 +356,12 @@ preference, a centralized pass resolves conflicts:
   suggestion.
 - All existing commitments are reserved first — an active commitment cannot
   be stolen out from under a teammate by someone planning ahead.
-- Sharing is capped: at most two fighters per enemy under normal
-  circumstances. If every legitimate suggestion is claimed, a fighter may
-  join a one-on-one fight to make it two-on-one — but never pile onto a
-  fight that already has two through ordinary sharing. Existing claims and
-  urgent self-defense are handled separately; this is not a promise that
-  three attack animations can never overlap in a live fight.
-- If even that is impossible, the fighter takes an explicit **hold**: he
-  stays available, supports, defends, and waits for the picture to change.
-  A fighter in hold never starts opportunistic attacks — he is a reserve,
-  not a loose cannon.
+- Normal sharing adds a second fighter to an existing one-on-one. The
+  limit is not absolute: urgent self-defense can override it, and fighters
+  can stack onto the least crowded valid fight if no free or shareable
+  matchup remains.
+- With no usable matchup, the fighter stays available, supports and
+  defends. A defensive watch alone does not authorize a new swing.
 
 **Helping the player without breaking the line.** When an enemy is covered
 only by the player and is within the player's melee release range, one
@@ -365,15 +382,22 @@ looking away; or the target himself holding a block that cannot be got round.
 
 - The fighter reads every enemy within reach, not only his own: who is
   blocking, who is loading, who is swinging, and at whom.
-- If his opponent covers the loaded attack and a neighbour is open, he can
-  drop the ready and wait for the switch to be granted. The opening still
-  has to pass the normal reach, safety, and matchup checks.
+- A quick-switch offer does not discard an already loaded attack. The
+  fighter completes that attack or answers an actual incoming strike
+  before considering a new temporary visit. A planning offer is not a
+  guaranteed opening, so it must not buy a wasted cancel and windup.
 - The window allows one quick swing and can end sooner if it becomes
   unsafe or the candidate is lost. Return to the primary if that matchup is
   still valid; otherwise choose normally. A cooldown separates switches.
 - **Teammates are told it is a switch.** The original opponent stays claimed
   for the whole excursion, so nobody abandons their own matchup to pick up a
   man who only looks free.
+
+**No special step-in.** The bounded 0.8 m temporary approach from
+05a3638f was removed at the user's request. Quick switches use the
+baseline strike-range, line-fit, facing, exposure, action-state and
+cooldown checks. Ordinary footwork remains, but a temporary switch no
+longer grants an exception to formation movement.
 
 ## 13. What targeting deliberately does not do
 
@@ -387,6 +411,23 @@ looking away; or the target himself holding a block that cannot be got round.
   changes. If the original opponent is still valid, the fighter is still
   committed to him when the defensive moment passes.
 
+**Approved targeting handoff**
+
+When a nearby teammate (including the player if the planner reads them as
+covering the same opponent) is already on the fighter's current opponent,
+the fighter can commit to a different enemy who is already targeting them.
+The planner picks the nearest eligible unclaimed attacker within 1.5 times
+the fighter's melee reach, without crossing a fight or taking a blocked
+route. This can happen on the next eligible targeting pass rather than
+waiting for the normal rules to pull the fighter off the shared opponent.
+
+For example, if the player joins a teammate against Enemy A while Enemy B
+is also on that teammate, the teammate can take B. A is then free to choose
+the player under the usual rules; the handoff does not assign A a target.
+
+This is a new commitment, not a temporary quick switch. It does not cancel
+a readied or in-flight attack. The handoff itself does not change quick
+switches, movement, facing, threat detection, blocking, or attack logic.
 
 ---
 
@@ -451,6 +492,22 @@ and weapon reach. A normal line station is set at about 86% of reference
 reach from the enemy front; local fighting distance is a separate decision
 adapted to the fighter's own matchup.
 
+**Keep up with the shoulders.** In the fighting line or a push, a fighter
+with a usable nearby matchup can step forward or ease back toward the depth
+of the one or two fighters directly beside him. Only abreast neighbors
+within about three meters count; an allied player in that position counts
+too. The correction starts at roughly 0.45 meters of depth difference and
+eases off below 0.2 meters. It changes the local step, not the fighter's
+opponent or his permanent place.
+
+It is not a group retreat. A nearby enemy behind the line bearing or about
+1.5 seconds of sustained two-on-one pressure suspends this extra adjustment.
+Short local goals also avoid crowding and are limited by distance to the
+fighter's own opponent. That allowance can still leave him outside actual
+swing reach; it is not a guarantee that a strike stays available. Immediate
+threats, release tracking, body spacing and blocked ground can all supersede
+the step.
+
 ## 17. Modes of the line
 
 The line as a whole has modes that change what individuals do:
@@ -472,11 +529,11 @@ than opening a hole. Each fighter still has a limited give-ground budget;
 this change does not adjust normal fighting distance or formation places.
 An emergency step to keep two opponents in view is a separate decision.
 
-**Rejoin** — a fighter separated from the group — by knockback, pursuit, or
-bad luck — abandons whatever he is doing and returns. Rejoining outranks
-nearly everything except answering an immediate attacker. A fighter who is
-back with the group is worth two alone; this is also why targeting grades
-down far chases, so separations rarely happen in the first place.
+**Rejoin** — a small group out of contact may reconnect with a nearby larger
+group, and an isolated fighter not already under close pressure may look
+for an ally before taking a bad fight. This is not a forced return from an
+active exchange. The short shoulder step cannot reunite two fights that have
+already separated.
 
 ## 18. Relief and reserves within the line
 
@@ -486,8 +543,9 @@ Because the line is shared, one fighter's trouble is visible to the rest:
   who shifts along the line rather than charging across the field.
 - When the line has more men than the enemy front has room for, the surplus
   waits a step behind and wraps round or fills in as places open.
-- A fighter with no valid matchup holds, watches and defends instead of
-  piling onto a fight that already has two.
+- A fighter with no valid matchup holds, watches and defends. If everyone
+  already has an opponent, an otherwise usable fight can still be shared
+  beyond two as a last resort.
 
 Swapping out a wounded or losing fighter is not part of the design today: the
 line does not look at health.
@@ -589,8 +647,8 @@ never is.
 
 This is distinct from the line's bounded give-ground step. Several short
 pressure steps can still add up to a long retreat if the fighter keeps
-finding a better view farther back. The latest arena session shows this
-failure: the fighter held both opponents in view but kept conceding ground.
+finding a better view farther back. An earlier arena session showed this
+pattern: the fighter held both opponents in view but kept conceding ground.
 The open design question is when enough room has been made to hold, or
 whether a lateral step can preserve both coverage and striking distance.
 
@@ -599,20 +657,23 @@ whether a lateral step can preserve both coverage and striking distance.
 **Steering is not movement.** A requested look direction can differ from
 the fighter's actual view and from the heading that turns a step into
 forward, backward, or sideways movement. The fighter may look diagonally
-toward a threat while continuing a lateral step. The intended heading
-normally follows these priorities:
+toward a threat while continuing a lateral step. A committed opponent does
+not lock the fighter's view on them. The intended heading normally follows
+these priorities:
 
-1. **When aligning for release or releasing**, the fighter aims at the
-   opponent selected for that swing rather than keeping the free-look
-   heading. Ready attacks and feints have not committed to this yet.
+1. **When aligning for release or releasing**, the existing release-facing
+   path aims at the opponent selected for that swing. Ready, hold and feint
+   retain the baseline free-attention behavior. The attack/defense
+   correction does not replace the facing policy.
 2. **When guarding or defending**, the fighter looks at the attacker — and
    here the one deliberate facing exception exists: the guard direction is
    *blended* with the joint threat-coverage direction. The fighter turns
    enough to defend, but no more than needed, keeping as much of the rest
    of the threat picture in view as the defense allows.
 3. **When nearby and uncontested**, the fighter tracks the live bearing of
-   the committed opponent. At distance or without a clear matchup, the
-   group front guides the advance and look.
+   the current opponent, including a still-loaded swing's opponent if the
+   planner has changed the next matchup. At distance or without a clear
+   matchup, the group front guides the advance and look.
 4. **Under pressure with no guard need**, the joint step-and-look decision
    can hold a heading that covers both threats rather than recentering on
    either one every time they move.
@@ -644,9 +705,10 @@ The design accepts this and plans in consequence:
   never depends on centimeter precision.
 - A step can stop when the route or threat picture changes. A new guard
   can also veto a step if turning to block would leave a blind spot.
-  Deliberate locomotion is suppressed during release alignment and the
-  released strike; this does not mean the animation itself cannot move
-  the fighter.
+- Release alignment and the swing do **not** stop the feet by themselves.
+  The fighter follows the selected opponent's movement if they're drifting
+  out, and removes movement away from them when already close. Ground and
+  body clearance still apply; this is follow-through, not a forced lunge.
 
 ## 25. What movement never does
 
@@ -654,10 +716,10 @@ The design accepts this and plans in consequence:
   not taken — even when the target logic would love it.
 - It never crosses between an engaged pair. The space of someone else's
   fight is occupied, socially as well as physically.
-- It never accepts a position whose exposure was not evaluated. "Reachable"
-  is not "acceptable" — this distinction, introduced after live testing
-  showed fighters stepping into exposed positions, is now load-bearing
-  throughout the design.
+- For ordinary footwork, "reachable" is not "acceptable": a step must also
+  preserve coverage or improve the pinch. Release follow-through has a
+  separate path: it uses clearance and the pre-release exposure check, but
+  does not rerun the ordinary step-and-look search during the swing.
 - It never serves the formation at the expense of survival. Formation is a
   means; coverage and positioning are the end.
 
@@ -682,8 +744,10 @@ The stages have different jobs:
    repositioning and defense rules still apply during the redirect.
 4. **Align and release.** Check range and exposure, align to the swing's
    target, and release only when sufficiently centered. Before the swing
-   actually leaves the ready, an unsafe opening can still cancel it.
-5. **Recover.** Finish the swing, take a short recovery beat, and return to
+   actually leaves the ready, an unsafe opening keeps it loaded; only
+   actual defense or losing all nearby reachable opponents abandons it.
+5. **Follow through and recover.** Keep tracking the same opponent while
+   the swing is in flight. Finish it, take a short recovery beat, and return to
    approach. A short, context-sensitive reset helps decide when the next
    attack can start; it does not discard the target.
 
@@ -704,13 +768,21 @@ weapon actually swinging matters.
   ordinary stepping alone does not forbid it.
 - **While loaded:** feet and view are still free within the safety limits.
   The fighter can wait as far out as about 160% of reach, not swing from
-  there. A lost matchup, an incoming threat, an eligible quick-switch
-  opening, or a ready lasting about 2.2 seconds can end the hold.
+  there. Planner changes, quick-switch offers, turns, and elapsed ready
+  or aim time do not reset the attack. Actual defensive input can interrupt
+  it. When its opponent leaves release reach, a nearby enemy within about
+  105% of reach can receive the same loaded swing without a new windup or a
+  permanent matrix handoff. Without an alternative, a small closing gap
+  may stay loaded; if the opponent is lost beyond that gap, cancel safely.
 - **To release:** the opponent must be within about 105% of reach, nearby
   pressure must stay in view when turning to aim, and the turn must not
   expose the fighter's back. If a safe release is not yet available, the
-  fighter can stay loaded briefly. Final alignment has up to about half a
-  second; failure to align safely cancels rather than forcing a strike.
+  fighter stays loaded. Baseline release alignment remains its original
+  phase rather than a new pending-release Windup state. Actual incoming
+  defense can interrupt that alignment; mere pressure cannot discard it.
+  There is no ready or aim timeout forcing a reset. This is not a
+  forced unsafe release. Engine hit reactions and an attack direction
+  that never physically readied can still require recovery.
 
 **What the neighbours are doing sets the temper.** An opening nearby means
 press: the pause before the next attack shrinks. Two or more swings loaded at
@@ -722,7 +794,7 @@ itself a reason to stop attacking.
 Held attacks and feints are a normal part of group fighting, not an exception.
 The ordinary attack choice gives held attacks about a 35% share and feints
 about 30%, before quick openings and reactive redirects. A feint chain is
-bounded at four redirects. They are performed with the camera free, so the
+bounded at two redirects in managed group fights. They are performed with the camera free, so the
 fighter keeps watching the fight around him while he baits.
 
 Fighters also **fall for them**. Facing a long hold, a fighter will often
@@ -738,11 +810,35 @@ turning enough to defend, as described in facing — but his commitment, his
 positioning intent, and his plan remain anchored on his own opponent. The
 block is a moment; the fight continues.
 
-The defense layer itself is the duel-proven system: anticipation from the
-attacker's windup, direction estimation, timed blocks rather than held
-panic-guarding. In group combat it additionally listens to the threat
-awareness layer, so a fighter who knows a second enemy is closing can
-pre-position his guard rather than reacting at the last frame.
+The defender reads the windup and the attacker's position. Against the
+committed opponent or a near-frontal attacker, a shield uses the spar
+convention: up for overhead, down for thrusts and low coverage for lateral
+swings. A shield facing a secondary attacker from the side chooses a side
+guard, including against vertical attacks today. Without a shield, side
+position still informs lateral blocks, but overhead and thrust keep their
+vertical guard directions.
+
+**Defense chance is 80%.** Managed arena and field infantry use one
+80% decision per incoming release, for both primary and side attackers,
+including the player. The same attacker/release shares its cached decision
+across both paths; a miss is not rolled again every frame. Old feint,
+side, move-type, forecast, script and chain penalties do not reduce this
+managed chance, and a successful roll does not face a second latency race.
+The decision waits until the defender is not inside its own uninterruptible
+release. Legacy duel and spar tuning is unchanged.
+
+The original spam-counter mechanism also remains. Repeated lateral player
+swings must have confirmed blocked/parried outcomes before they arm its
+counter. An armed counter forces its next block so the existing impact
+callback can invoke MasterStrike or Clinch. This is the baseline exception
+to ordinary 80% decisions, not a new random-counter policy.
+
+A missed decision is separate from guard geometry. No manufactured
+wrong-line guard cancels a managed loaded attack on a failed roll. A hold
+or feint can still bait a guard when the fighter is not already loading an
+attack. The chance is to issue a legal defensive answer, not an 80% hit
+prevention guarantee: reach, facing, shield or weapon contact, hit stun,
+and the engine's block/parry classification still apply.
 
 After a successful defense, the fighter does not freeze or fixate. He
 returns to his plan: the step he was making, the opponent he was fighting,
@@ -826,8 +922,9 @@ inside it:
 
 The design is verified at three levels:
 
-**The simulator.** A whiteboard-scale reimplementation of the same decision
-logic — same rules, same tuning values — runs battles at high speed and
+**The simulator.** A whiteboard-scale application sharing the targeting, line
+and local-footwork decisions, with simplified handling of the exchange,
+runs battles at high speed and
 measures them: how much time fighters spend abreast of their line, how
 often backs are exposed to close enemies, how much time is spent in reach
 of an opponent, how often commitments flip. The simulator is a design
@@ -836,9 +933,35 @@ intended shapes" cheaply and repeatedly, before any live test.
 
 **Regression scenarios.** Scripted situations — a rear approach on an
 engaged fighter, a 2v1 pinch, a line meeting a line, a baited fighter —
-check specific behaviors. Two additional checks cover an idle teammate
-releasing a swing alongside the player and a retreat keeping its original
-endpoint after the fighter has already moved.
+check specific behaviors. Additional checks cover an idle teammate
+releasing a swing alongside the player, a retreat keeping its original
+endpoint after movement, the covered-opponent handoff with either player
+or AI support, and preserving readied or released attacks during that
+handoff. Checks retain ready/hold/feint/pending-release attacks across long
+waits, turns and matrix changes; redirect a loaded swing when its opponent
+leaves reach; and distinguish free pre-release attention from release-only
+follow-through. A 4,096-opportunity defense sample also checks cached
+decisions and missed-roll initiative. A separate runtime check executes
+the production exchange/counter branches with engine stand-ins and compares
+the baseline attack-state code verbatim. It checks actual attack-plus-block
+feint forwarding, the two cancellation exceptions, and the existing
+MasterStrike bridge invocation, not rendered weapon animation.
+
+**Runtime and simulator synchronization.** BattleBoard links the current
+planner, commitment rules, group tactics, coordination, battle-line and
+foot-movement sources rather than copying them. Its adapters consistently
+use inferred player focus for incoming, coverage, pressure, openings,
+pile and crossing-pair reads. Projected fighting pairs use the runtime's
+1.8-meter contact limit, and active attacks reach the shared line keeper.
+Defense uses the shared 80%
+policy with one cached decision per incoming release. No temporary
+step-in is introduced.
+Weapon animation, shield contact, navmesh, gait and collision physics
+remain engine-specific approximations on the board. BattleBoard's timed
+fake and aim stages are not the game's FeintCancel/FeintReady/release
+alignment implementation. This correction deliberately leaves the board's
+movement and facing source alone; runtime regression checks cover the
+restored FSM boundary separately.
 
 **Live play.** The final arbiter. The simulator cannot measure how the
 fight *feels*, and several important failures (the blind rear turn, the
@@ -847,43 +970,84 @@ only then reproduced in the simulator.
 
 ## 36. Current measured state
 
-**Controlled simulation.** Compared with the preceding good build in
-matched 45-second fights:
+**Current verification, January 1 (cd70adb2).** The installed DLL/PDB and
+module registration were checked in Modules/BCCrBridge. Production
+exchange/counter checks pass, including verbatim baseline attack-state
+comparison. BattleBoard exchange and footwork checks pass; its 4,096
+defense samples selected 3,289 answers (80.3%). None establishes actual
+animation or successful contact rates. This correction is not yet live-tested.
 
-- **8 against 8 line:** retreats longer than one meter fell from 36 to 0;
-  time in reach rose from 81% to 91%, and fighters abreast rose from 93% to 100%.
-- **20 against 20 scattered:** long retreats fell from 70 to 3; time in reach
-  held at 73% and fighters abreast rose from 96% to 97%. Swings fell slightly,
-  from 710 to 685. The average nearest enemy was one centimeter closer.
-- **24 against 24 scattered:** long retreats fell from 50 to 12. Very close
-  encounters, under 1.1 meters, rose from 0.9% to 1.4% of measured samples.
+**Evidence from ai166 (507c9c7b).** The user reported no visible feints
+and no MasterStrikes. Feint intent/re-ready labels are not proof against
+that observation. The log contains 338 passing decisions of 441 logged
+rolls (76.6%), but no spam-counter entries. The managed chance path had
+bypassed the tracker that arms those counters; that call is restored.
+Shield contacts, weapon blocks/parries and hit outcomes must be distinguished
+from rolls. New diagnostics report both guard input and collision result.
 
-**Live arena, December 26.** The player confirmed that the random backward
-movement no longer appeared. This was a six-against-six run, not a matched
-before-and-after test. The log shows fighters stopping during ordinary
-give-ground windows. It also shows one defender travel about two meters
-while actively repositioning against two opponents. That is a separate
-pressure response, not a recurrence of the random retreat. Leave ordinary
-retreat and formation rules alone unless the original symptom returns.
+**Earlier 507c9c7b simulator smoke runs.** Thirty-second runs
+completed for six-against-six line, eight-against-eight scatter, and
+six-against-three uneven layouts. Every survivor had a commitment and no
+far chase was sampled. Sampled time in reach was 73%, 66% and 57%,
+respectively. Contact time remains imperfect; completing a smoke run is
+not a claim of good behavior in every scenario.
 
-The run shows allies releasing swings against opponents engaged with the
-player, but did not record an assignment through the new idle-assist rule.
-In the clearest case of a teammate standing by, his effective weapon reach
-was about 1.15 meters and the enemy was often 1.5 to 1.7 meters away.
-He later joined when the enemy turned to attack him. One 1.2-meter sample
-was near the release threshold; the rounded distance does not establish
-why the assist was declined. The simulation confirms the already-in-reach
-assist case; the live run shows the just-out-of-reach case is still open.
+**Earlier controlled simulation.** In ten shove runs with six to eight fighters per
+side, the share of neighbors more than 0.45 meters out of level fell from
+23% to 12%; time in reach went from 90% to 89%. Larger fights varied enough
+that no clear benefit was established there.
 
-Among 394 recorded attack cancellations, 205 were for reach, 119 for
-switching to an opening, 68 for incoming releases, and two for threat
-visibility. The run logged 67 temporary opening attempts, not 67 hits.
-These are counts of logged events, not rates for the whole fight. They
-support working on good attack opportunities, not simply starting more
-attacks or letting fighters strike farther.
+**Live arena, December 27.** The 8523f2fd baseline was logged in five
+six-against-six rounds and two two-against-two rounds, with the player on a
+team. In the full AI-roster snapshots after 20 seconds in six-against-six,
+61% of assigned samples were within approximate release reach (105% of
+personal reach using rounded logged distances), compared
+with 67% on the earlier baseline and 51% on the rejected movement build
+using the same filter. The share farther than 2.6 meters was about 5%,
+versus 3% and 14%, respectively. These rounds were not matched trials.
 
-For a fair live comparison, repeat the same arena setup and weapons. Count
-matchups, attack starts, releases, and hits separately.
+- **Follow-through is visible.** Fighters were moving in about 94% of
+  sampled swing-release states in the six-against-six rounds. This confirms
+  movement, not that every step tracked well or made the swing land.
+- **Both shoulder steps are active.** Backward corrections were logged
+  more often than forward ones. The log does not show which neighbor
+  triggered each step or whether the step improved the line.
+- **Splits remain.** Four six-against-six rounds showed sustained separate
+  clusters, using a four-meter link between recorded AI positions. Some
+  included an AI fighting the player; others had a separate AI pair. The
+  player's position is not in these snapshots, so the clusters cannot
+  establish who started the split.
+- **The primary shield correction works at the choice level.** Recorded
+  primary overhead and thrust choices use vertical guards; secondary
+  guards still include lateral choices against vertical attacks. Against the
+  player, the engine marked 45 of 107 logged shield contacts correct-side
+  in the six-against-six rounds. A guard choice and a collision result are
+  different measurements.
+- **Baseline quick switches wasted readies.** Only 75 of 185 logged switch
+  cancellations were followed by a published temporary switch for the same
+  fighter within one second, across all seven rounds. Logs are capped and
+  the attribution is by timing, not by a linked decision identifier. The
+  current initiative fix removes offer-driven ready cancellation; it has
+  regression coverage but no new live confirmation.
+
+**Live confirmation, December 28.** A new six-against-six round used the
+same build. The player confirmed that nearby fighters backpedaled to keep
+formation, but broke from that movement when drawn out by an approach from
+behind. All eleven AI fighters logged a backward shoulder correction. In
+one rear approach, a fighter adjusted his step and facing toward the
+player without dropping his current opponent. Fighters moved in 612 of
+635 sampled swing releases. The fight still split; local shoulder
+adjustment is not a way to bring separated fights back together.
+
+The player also confirmed that the blocks went in the expected directions.
+All 24 logged shield blocks against the player did zero damage, even though
+the engine classified only 14 of them as correct-side contacts. That
+classification alone is not a reason to change the tested guard behavior.
+
+An earlier live test confirmed the original random retreat was gone.
+Longer two-threat repositioning remains a separate behavior. Likewise,
+simulator support for an already-in-reach ally does not prove that live
+allies time their swing well or step into reach when just outside it.
 
 ## 37. Known limitations and open problems
 
@@ -894,15 +1058,17 @@ matchups, attack starts, releases, and hits separately.
   ally can be close to a player fight without a valid swing. Conversely,
   a fighter already in reach can still be busy defending or recovering.
   These are different reasons for seeming passive.
-- **Crowding and opportunism.** Commitments can change too often in dense
-  fights, while the line can still miss a favorable local push. Tune neither
-  until the two-on-one cases are understood.
+- **Following keeps contact, not necessarily strike range.** A shoulder
+  adjustment can take a fighter from release reach to beyond it. Repeated
+  nudges are not tracked as one retreat. Don't assume that every adjustment
+  is safe just because the local step is small.
 - **The player is a special case.** Human intent is inferred from movement,
   attention, and action; test player-assisted fights separately from AI-only
   fights.
-- **Scope.** Terrain constrains individual steps but does not yet inform
-  where the line forms. Cavalry, ranged enemies, and mixed forces are outside
-  this infantry melee design.
+- **Terrain and splits.** Terrain constrains individual steps, but there's
+  no coordinated wall or rock escape while fighting and no forced rejoin
+  for fragments already engaged. Cavalry, ranged enemies, and mixed
+  forces are outside this infantry melee design.
 
 ## 38. The design in one paragraph
 
@@ -914,24 +1080,44 @@ without abandoning their matchup, and commit to the release only when reach
 and exposure allow it. The founding principle is that all these decisions
 come from the actual fight as each fighter sees it.
 
-## 39. Recommended next tests and design work
+## 39. Priorities for the next frontline improvements
 
-- **Separate positioning failures from timing failures.** Repeat the same
-  two-on-one with a short weapon and a longer one, and with the ally already
-  in reach and just outside it. For each missed opportunity distinguish
-  no opponent, outside personal reach, line or route restriction, guarding
-  or recovering, and a readied attack whose release is unsafe.
-- **Sharpen the supported fighter's attack timing.** When the defender
-  guards against, winds up at, or recovers from attacking the teammate, the
-  supporting fighter should recognize whether there is a safe lane for a
-  quick strike, a hold, or a feint. Measure how soon each attacker releases
-  from a usable position. Keep defense available before release and do not
-  redirect a swing already in flight. If the ally cannot find a usable
-  position, test a short lane-safe step separately; do not shorten normal
-  spacing or extend weapon reach to manufacture a swing.
-- **Review the outnumbered defender separately, after supported attacks.**
-  If repeated pressure steps make the defender lose fighting range even
-  after both opponents are in view, compare holding, a lateral step, and
-  continued retreat in that specific situation. Keep the real escape for
-  an imminent flank or release. Do not reopen the fixed random retreat or
-  retune ordinary formation spacing to solve this case.
+These are proposed tests and changes, not features of the current build.
+Keep the tested build as the reference. Preserve ordinary spacing, the
+verified block behavior, defense before release, and movement through the
+swing. Change one thing at a time.
+
+1. **Keep shoulder steps within fighting reach.** If a fighter can already
+   strike his opponent, shorten or skip a formation step that would take
+   that swing away. If he is already out of reach, closing on his own
+   opponent comes before leveling with a neighbor. Defense and urgent
+   footwork take priority in either case. Start here: compare the same
+   shove, rear pass, and sustained two-on-one against the baseline.
+   Record the player position, which neighbor prompted the step, actual
+   movement, strike reach, and rear coverage. Keep the change only if the
+   line still adjusts without losing usable swings or exposing backs.
+
+2. **Keep a rear threat local.** Record the player's movement alongside
+   fighters' facing, steps, and matchup changes. Let fighters actually
+   threatened turn or peel; their neighbors should keep fighting the
+   main front if it is still safe. If someone gets drawn away, look for
+   a safe moment to reconnect rather than ordering him out of an active
+   exchange. Check who responds and who stays on the front, not just how
+   straight the line looks.
+
+3. **Give a trapped line a short way out.** When several neighbors are
+   genuinely blocked by the same obstacle, test one small shared step
+   toward open ground. Each fighter still checks bodies, threats, and
+   reach. Stop the shift as soon as the line is clear. Success means the
+   line clears the obstacle and fighters can still attack and defend,
+   not merely that they move sideways. Do not store a lasting shift or
+   force a regroup while engaged.
+
+4. **Validate nearby openings and retained initiative.** Follow the same
+   quick-switch candidate from offer to release. Verify live that the
+   implemented initiative fix preserves the readied swing unless actual
+   defense or losing reachable opponents requires cancelling it.
+   Then test a second attacker in a two-on-one: when already in reach,
+   does he release before the defender recovers from facing his teammate?
+   Test a just-out-of-reach ally separately as a footwork problem, not a
+   reason to increase aggression or extend weapon reach.

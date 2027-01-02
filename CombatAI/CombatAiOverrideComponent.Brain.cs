@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using TaleWorlds.Core;
 using TaleWorlds.Library;
 using TaleWorlds.MountAndBlade;
@@ -517,6 +518,8 @@ namespace CombatAI
         //   HOLD   stay loaded (the double-hold: whoever commits first loses the race)
         private bool ReviewAttackState(Agent target, Agent.ActionStage pStage)
         {
+            if (ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission))
+                return false;
             bool quickReady = pStage == Agent.ActionStage.AttackQuickReady;
             float pWatch = MathF.Clamp(ReviewWatchBase + ReviewWatchGain * _caution + (quickReady ? ReviewQuickReadyWatch : 0f), 0f, 0.85f);
             float pRisk = quickReady || ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission)
@@ -724,6 +727,9 @@ namespace CombatAI
         // to where they usually end up -- a read, and a gamble.
         private void RaiseEarlyGuard(Agent target, string tag, Agent.UsageDirection forcedSide = Agent.UsageDirection.None)
         {
+            if (ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission)
+                && CommitmentActionInFlight)
+                return;
             // Cav release-only defense: brain early guards are the held-block
             // model we're replacing -- never arm them on the mounted path.
             if (_cavDriving)
@@ -1006,6 +1012,30 @@ namespace CombatAI
         private readonly int[] _sideRollIdx = { -1, -1, -1, -1 };
         private readonly float[] _sideRollAt = { -99f, -99f, -99f, -99f };
         private readonly bool[] _sideRollOk = new bool[4];
+        private readonly Dictionary<Agent, bool> _managedReleaseRolls = new Dictionary<Agent, bool>();
+        private readonly List<Agent> _endedManagedReleases = new List<Agent>();
+        private readonly HashSet<Agent> _managedGuardInputs = new HashSet<Agent>();
+        private int _managedGuardInputLogs;
+
+        private void NoteManagedGuardInput(Agent attacker, Agent.MovementControlFlag flag)
+        {
+            if (!_managedGuardInputs.Add(attacker) || _managedGuardInputLogs++ >= 200) return;
+            CombatAiLog.Log($"[GDEF-INPUT] #{Agent.Index} attacker=#{attacker.Index} flags={flag} " +
+                $"own={Agent.GetCurrentActionStage(1)} fsm={_duelState} (input, not confirmed contact)");
+        }
+
+        private void RefreshManagedReleaseRolls()
+        {
+            _endedManagedReleases.Clear();
+            foreach (Agent attacker in _managedReleaseRolls.Keys)
+                if (!CombatLive(attacker) || attacker.GetCurrentActionStage(1) != Agent.ActionStage.AttackRelease)
+                    _endedManagedReleases.Add(attacker);
+            foreach (Agent attacker in _endedManagedReleases)
+            {
+                _managedReleaseRolls.Remove(attacker);
+                _managedGuardInputs.Remove(attacker);
+            }
+        }
 
         private void TrackSparReleaseEdges(Agent player, Agent attacker)
         {
@@ -1157,6 +1187,25 @@ namespace CombatAI
 
         private bool GroupReleaseBlockRoll(Agent releaser, bool side)
         {
+            if (ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission))
+            {
+                if (releaser != null && releaser.IsMainAgent)
+                {
+                    if (_brainClock > _spamCounterUntil) _spamCounterArmed = false;
+                    TrackSpamSide(releaser);
+                }
+                // The baseline spam counter forces its Nth block so the
+                // confirmed impact can trigger MasterStrike/Clinch as in duel.
+                bool counter = releaser != null && releaser.IsMainAgent && _spamCounterArmed;
+                bool blocks = counter || DuelRng.NextDouble() < ManagedGroupTactics.GroupBlockChance;
+                _releaseBaited = false;
+                FightScript.NoteAiDefensiveEvent();
+                if (_gblockLogCount++ < MaxGblockLogs)
+                    CombatAiLog.Log($"[GBLOCK] Agent #{Agent.Index}: attacker #{releaser?.Index ?? -1} " +
+                        $"release p={(counter ? 1f : ManagedGroupTactics.GroupBlockChance):F2} managed=1 " +
+                        $"counter={counter} own={Agent.GetCurrentActionStage(1)} -> {(blocks ? "PASS" : "MISS")} (decision only)");
+                return blocks;
+            }
             float script = FightScript.BlockLogitShift;
             float cluster = GroupClusterLogit(releaser);
             float distract = GroupDistractLogit(releaser);
@@ -1214,7 +1263,8 @@ namespace CombatAI
         // defenders run the group roll with the side-attack miss factor; the
         // spar defender keeps its own roll.
         private bool SideRollFor(Agent sideThreat)
-            => CombatAiState.GroupFightMode && !SparBrainActive
+            => ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission)
+                || CombatAiState.GroupFightMode && !SparBrainActive
                 ? GroupReleaseBlockRoll(sideThreat, true)
                 : SparAttackerBlockRoll(sideThreat);
 
@@ -1229,6 +1279,14 @@ namespace CombatAI
             if (sideThreat == null
                 || sideThreat.GetCurrentActionStage(1) != Agent.ActionStage.AttackRelease)
                 return false;   // not in release: never a stale value
+            if (ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission))
+            {
+                // Observe the actual stage end, not a 0.2s call-gap heuristic.
+                // Looking away and back at the same swing must not buy a reroll.
+                if (!_managedReleaseRolls.TryGetValue(sideThreat, out bool answer))
+                    _managedReleaseRolls[sideThreat] = answer = GroupReleaseBlockRoll(sideThreat, true);
+                return answer;
+            }
             int idx = sideThreat.Index;
             int free = -1, oldest = 0;
             for (int i = 0; i < _sideRollIdx.Length; i++)

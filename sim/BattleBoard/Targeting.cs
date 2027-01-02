@@ -26,6 +26,9 @@ namespace BattleBoard
         public string LastPassSummary = "";
         public int Pass;
 
+        // Production uses inferred player focus in the same intent map as AI commitments.
+        private int TargetOf(Fighter fighter) => fighter.IsPlayer ? PlayerFocus.Target : fighter.Committed;
+
         private const float PassDt = 0.3f;
         private const float LeadSeconds = 0.5f;
         private float _lastPass = -99f;
@@ -71,7 +74,7 @@ namespace BattleBoard
             }
             ContactLines.Clear();
             foreach (Tactics.Clash clash in Tactics.Clashes(tagged, (ta, tb) => ta != tb, 3f,
-                (a, b) => { var fa = w.ById(a); return fa != null && fa.Committed == b; }))
+                (a, b) => { var fa = w.ById(a); return fa != null && TargetOf(fa) == b; }))
             {
                 Tactics.ContactSegment seg = Tactics.StraightBorder(clash.Midpoints);
                 if (seg.Points != null) ContactLines.Add(seg);
@@ -135,7 +138,7 @@ namespace BattleBoard
             foreach (Fighter a in w.Agents)
                 if (a.Alive)
                     units.Add(new ManagedGroupCoordination.Unit(a.Id, a.Team, new Tactics.Point(a.Pos.X, a.Pos.Y),
-                        Fighter.Reach, a.IsPlayer ? PlayerFocus.Target : a.Committed, !a.IsPlayer, a.ShakenUntil > w.Now));
+                        Fighter.Reach, TargetOf(a), !a.IsPlayer, a.ShakenUntil > w.Now));
             GroupOrders.Update(units, Frontline, w.Now);
 
             // pressure[victim] = live attackers committed to victim and close
@@ -143,11 +146,11 @@ namespace BattleBoard
             var closeMelee = new HashSet<int>();
             foreach (Fighter attacker in w.Agents)
             {
-                if (!attacker.Alive || attacker.Committed < 0) continue;
-                Fighter victim = w.ById(attacker.Committed);
+                if (!attacker.Alive || TargetOf(attacker) < 0) continue;
+                Fighter victim = w.ById(TargetOf(attacker));
                 if (victim == null || !victim.Alive || victim.Team == attacker.Team) continue;
                 float d = (victim.Pos - attacker.Pos).Length();
-                if (d > 4f) continue;
+                if (d > (attacker.IsPlayer ? 6f : ManagedChargeTargetPlanner.NearbyMeters)) continue;
                 pressure[victim.Id] = pressure.TryGetValue(victim.Id, out int n) ? n + 1 : 1;
                 closeMelee.Add(attacker.Id);
             }
@@ -187,8 +190,8 @@ namespace BattleBoard
             var pressuredAllyHint = new HashSet<int>();
             foreach (Fighter attacker in w.Agents)
             {
-                if (!attacker.Alive || attacker.Committed < 0) continue;
-                Fighter victim = w.ById(attacker.Committed);
+                if (!attacker.Alive || TargetOf(attacker) < 0) continue;
+                Fighter victim = w.ById(TargetOf(attacker));
                 if (victim == null || !victim.Alive || victim.Team == attacker.Team) continue;
                 if (pressure.TryGetValue(victim.Id, out int n) && n >= 2) pressuredAllyHint.Add(attacker.Id);
             }
@@ -221,10 +224,13 @@ namespace BattleBoard
                 ReleaseRisk = (a, b) => w.ById(a) is Fighter actor && w.ById(b) is Fighter foe
                     ? actor.Map.ReleaseExposure(Movement.Point(actor.Pos), b, Movement.Point(foe.Pos), Fighter.Reach) : 0f,
                 LineFit = GroupOrders.LineFit,
+                AllyOn = (a, b) => w.ById(a) is Fighter me && w.ById(b) is Fighter on && w.Agents.Any(ally =>
+                    ally.Alive && ally != me && ally.Team == me.Team && TargetOf(ally) == b
+                    && (ally.Pos - on.Pos).Length() <= Tactics.GroupStartReach * Fighter.Reach),
                 Exposed = (a, b) => w.ById(a) is Fighter from && w.ById(b) is Fighter foe && foe.Alive
                     && foe.Pos != from.Pos
                     && CombatAI.ManagedGroupTactics.Opening(foe.Combat.Phase == Exchange.Stage.Block,
-                        foe.Combat.IsAttacking, foe.Committed == a,
+                        foe.Combat.IsAttacking, TargetOf(foe) == a,
                         Vector2.Dot(foe.Face, Vector2.Normalize(from.Pos - foe.Pos))),
                 Log = null
             };
@@ -264,7 +270,7 @@ namespace BattleBoard
                         BackLine = false,
                         PendingWrite = false,
                         CurrentIncoming = a.Committed >= 0 && w.ById(a.Committed) is Fighter cur
-                            && cur.Alive && cur.Committed == a.Id,
+                            && cur.Alive && TargetOf(cur) == a.Id,
                         CurrentInMeleeFront = a.Committed >= 0 && w.ById(a.Committed) is Fighter mf
                             && mf.Alive && (mf.Pos - a.Pos).Length() <= Fighter.Reach
                             && Front(a, mf) >= 0.5f,
@@ -323,7 +329,7 @@ namespace BattleBoard
             float reach = Fighter.Reach;
             var raw = new List<C>();
             bool unengaged = self.Committed < 0;
-            bool onPile = self.Committed >= 0 && w.Agents.Count(x => x.Alive && x.Committed == self.Committed) >= 2;
+            bool onPile = self.Committed >= 0 && w.Agents.Count(x => x.Alive && TargetOf(x) == self.Committed) >= 2;
             float radius = onPile ? Math.Max(15f, Math.Min(8f, 5f * reach)) : Math.Min(8f, 4f * reach);
             Fighter current = self.Committed >= 0 ? w.ById(self.Committed) : null;
             float incumbentOffset = current != null && current.Alive ? (current.Pos - self.Pos).Length() : 0f;
@@ -338,7 +344,7 @@ namespace BattleBoard
                 bool incumbent = e.Id == self.Committed;
                 if (!GroupOrders.AllowsTarget(self.Id, e.Id, flatDistance, reach, incumbent, recentHit: false))
                     continue;
-                bool incoming = e.Committed == self.Id;
+                bool incoming = TargetOf(e) == self.Id;
                 bool helpingAlly = pressuredAllyHint.Contains(e.Id);
                 if (!unengaged && !incumbent && !(incoming && flatDistance <= incomingRange)
                     && !(helpingAlly && flatDistance <= ManagedChargeTargetPlanner.HelpMeters)
@@ -353,7 +359,7 @@ namespace BattleBoard
                 float distance = flatDistance / reach;
 
                 int pressuredAlly = -1;
-                if (!incoming && e.Committed >= 0 && w.ById(e.Committed) is Fighter victim
+                if (!incoming && TargetOf(e) >= 0 && w.ById(TargetOf(e)) is Fighter victim
                     && victim.Alive && victim.Team == self.Team && closeMelee.Contains(e.Id)
                     && pressure.TryGetValue(victim.Id, out int attackers) && attackers >= 2)
                     pressuredAlly = victim.Id;
@@ -402,7 +408,7 @@ namespace BattleBoard
 
         // Fighting pairs whose gap the route passes through (production
         // CountCrossings, simplified to static positions at whiteboard scale).
-        private static int CountCrossings(World w, Fighter self, Fighter enemy, Vector2 actorLead, Vector2 enemyLead)
+        private int CountCrossings(World w, Fighter self, Fighter enemy, Vector2 actorLead, Vector2 enemyLead)
         {
             Vector2 route = enemyLead - actorLead;
             if (route.LengthSquared() < 0.0001f) return 0;
@@ -410,14 +416,14 @@ namespace BattleBoard
             var seen = new HashSet<long>();
             foreach (Fighter p in w.Agents)
             {
-                if (!p.Alive || p.Committed < 0) continue;
-                Fighter q = w.ById(p.Committed);
-                if (q == null || !q.Alive || q.Committed != p.Id || q.Team == p.Team) continue;
+                if (!p.Alive || TargetOf(p) < 0) continue;
+                Fighter q = w.ById(TargetOf(p));
+                if (q == null || !q.Alive || TargetOf(q) != p.Id || q.Team == p.Team) continue;
                 if (p.Id == self.Id || q.Id == self.Id || p.Id == enemy.Id || q.Id == enemy.Id) continue;
                 long key = Math.Min(p.Id, q.Id) * 100000L + Math.Max(p.Id, q.Id);
                 if (!seen.Add(key)) continue;
                 Vector2 pa = p.Pos + p.Vel * LeadSeconds, pb = q.Pos + q.Vel * LeadSeconds;
-                if ((pb - pa).LengthSquared() > 3.5f * 3.5f) continue;
+                if ((pb - pa).LengthSquared() > 1.8f * 1.8f) continue;
                 Vector2 between = pb - pa;
                 float sideA = between.X * (actorLead.Y - pa.Y) - between.Y * (actorLead.X - pa.X);
                 float sideB = between.X * (enemyLead.Y - pa.Y) - between.Y * (enemyLead.X - pa.X);

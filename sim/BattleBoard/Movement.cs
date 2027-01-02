@@ -162,7 +162,7 @@ namespace BattleBoard
                 phase = clear.Length > 0.01f ? "around-fight" : "yield-fight";
             }
             Fighter target = w.ById(f.Committed);
-            if (!SpatialFootwork.CanTakeStep(f.Map, clear * Math.Min(0.7f, f.MoveGoalDistance),
+            if (!f.Combat.AimsSwing && !SpatialFootwork.CanTakeStep(f.Map, clear * Math.Min(0.7f, f.MoveGoalDistance),
                 target == null ? default : Point(target.Pos), target?.Alive == true,
                 threat == null ? default : Point(threat.Pos), threat != null, Fighter.Reach, target?.Id ?? -1, urgent: contact.Releasing))
             {
@@ -352,12 +352,13 @@ namespace BattleBoard
             var contact = victim != null ? new Tactics.Point(victim.Pos.X, victim.Pos.Y) : default;
             float reach = Fighter.Reach;
             Vector2 step = f.LineKeeper.Step(station, w.Now, f.Id, self, contact, victim != null, reach,
-                out float pace, out phase, f.Combat.IsReady) is var s ? new Vector2(s.X, s.Y) : default;
+                out float pace, out phase, f.Combat.IsAttacking) is var s ? new Vector2(s.X, s.Y) : default;
             float pd = victim != null ? (victim.Pos - f.Pos).Length() : float.MaxValue;
             f.PriorityMove = step.LengthSquared() > 0.42f * 0.42f
                 || station.Mode == CombatAI.ManagedBattleLine.Mode.Exposed
                 || station.Mode == CombatAI.ManagedBattleLine.Mode.Backing && step.LengthSquared() > 0.01f;
-            if (!f.PriorityMove && victim != null && pd > 0.01f && pd <= reach
+            if (!f.PriorityMove && phase != "keep-up" && phase != "ease-back"
+                && victim != null && pd > 0.01f && pd <= reach
                 && station.Mode != CombatAI.ManagedBattleLine.Mode.Backing
                 && station.Mode != CombatAI.ManagedBattleLine.Mode.Exposed)
             {

@@ -317,6 +317,7 @@ namespace BattleBoard
             w.Reset(perSide, obstacles);
             targeting.Reset();
             SimLog.Open();
+            SimLog.Space(w, perSide, w.Layout, obstacles, playerMode);
 
             Raylib.InitWindow(Renderer.ScreenW, Renderer.ScreenH, "BattleBoard — CombatAI whiteboard");
             Raylib.SetTargetFPS(60);
@@ -342,6 +343,7 @@ namespace BattleBoard
                     w.Layout = layouts[layout];
                     GotoReset(w, targeting, perSide, obstacles, playerMode, ref selected);
                     SimLog.Write($"[MODE] t={w.Now:F1} layout={w.Layout}");
+                    SimLog.Space(w, perSide, w.Layout, obstacles, playerMode);
                 }
                 if (Raylib.IsKeyPressed(KeyboardKey.R))
                 {
@@ -350,6 +352,7 @@ namespace BattleBoard
                     selected = -1;
                     if (playerMode) PickPlayer(w);
                     SimLog.Write($"[MODE] t={w.Now:F1} reset perSide={perSide} obstacles={obstacles} playerMode={playerMode} playerId={w.PlayerId}");
+                    SimLog.Space(w, perSide, w.Layout, obstacles, playerMode);
                 }
                 if (Raylib.IsKeyPressed(KeyboardKey.O))
                 {
@@ -358,6 +361,8 @@ namespace BattleBoard
                     targeting.Reset();
                     selected = -1;
                     if (playerMode) PickPlayer(w);
+                    SimLog.Write($"[MODE] t={w.Now:F1} obstacles={obstacles}");
+                    SimLog.Space(w, perSide, w.Layout, obstacles, playerMode);
                 }
                 if (Raylib.IsKeyPressed(KeyboardKey.P))
                 {
@@ -366,6 +371,7 @@ namespace BattleBoard
                     w.PlayerId = -1;
                     if (playerMode) PickPlayer(w);
                     SimLog.Write($"[MODE] t={w.Now:F1} playerMode={playerMode} playerId={w.PlayerId}");
+                    SimLog.Space(w, perSide, w.Layout, obstacles, playerMode);
                 }
                 if (Raylib.IsKeyPressed(KeyboardKey.Equal) || Raylib.IsKeyPressed(KeyboardKey.KpAdd))
                     speed = Math.Min(4f, speed * 1.5f);
@@ -464,11 +470,20 @@ namespace BattleBoard
                     remaining -= step;
                     StepWorld(w, targeting, playerInput, step, phases);
                     snapTimer += step;
-                    if (snapTimer >= 5f)
+                    if (snapTimer >= 1f)
                     {
                         snapTimer = 0f;
                         SimLog.Snapshot(w, targeting, phases);
-                        SimLog.Write($"[METRIC] t={w.Now:F2} {CohesionLine(w, targeting)}");
+                        if (playerMode && player != null && player.Alive)
+                        {
+                            float pf = MathF.Atan2(player.Face.Y, player.Face.X) * 180f / MathF.PI;
+                            Vector2 pmv = playerInput.HasValue ? playerInput.Value.move : Vector2.Zero;
+                            Vector2 plk = playerInput.HasValue ? playerInput.Value.look : Vector2.Zero;
+                            SimLog.Write($"[PLAYER] t={w.Now:F2} #{player.Id} pos({player.Pos.X:F1},{player.Pos.Y:F1}) face={pf:F0} " +
+                                $"move({pmv.X:F1},{pmv.Y:F1}) look({plk.X:F2},{plk.Y:F2})");
+                        }
+                        if ((int)(w.Now) % 5 == 0)
+                            SimLog.Write($"[METRIC] t={w.Now:F2} {CohesionLine(w, targeting)}");
                     }
                 }
 

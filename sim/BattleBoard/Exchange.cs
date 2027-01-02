@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using Commit = CombatAI.ManagedSuggestCommit;
 using Tactics = CombatAI.ManagedGroupTactics;
@@ -18,13 +19,15 @@ namespace BattleBoard
             public float Until, NextAttackAt, ReleaseAt, LastReleaseEnd, ReadySince, LastSwingAt, LastBlockAt;
             public int Attempts, Releases, Blocks;
             public bool PendingOutcome, WillFeint;
+            public Dictionary<int, (int Attempt, float End, bool Allowed)> DefenseRolls;
             public bool IsReady => Phase == Stage.Ready || Phase == Stage.Hold || Phase == Stage.Feint || Phase == Stage.Aim;
             public bool IsAttacking => IsReady || Phase == Stage.Release;
-            public bool AimsSwing => Phase == Stage.Aim || Phase == Stage.Release;
+            public bool AimsSwing => Phase == Stage.Release;
         }
 
         public static void Tick(World w)
         {
+            BlockIncoming(w);
             foreach (Fighter f in w.Agents)
             {
                 if (!f.Alive) continue;
@@ -33,17 +36,11 @@ namespace BattleBoard
                 Fighter target = w.ById(state.AttackTarget);
                 if (state.IsReady)
                 {
-                    bool switchOpening = state.Phase != Stage.Aim
-                        && CombatAI.ManagedSuggestCommit.SwitchOffered(f.Id, w.Now)
-                        && w.Now - state.ReadySince > 0.35f && Covers(target, f);
-                    if (f.Id == w.PinnedId || f.Committed != state.AttackTarget || switchOpening
-                        || w.Now - state.ReadySince > Tactics.GroupReadyLimit
-                        || !SafeWindow(w, f, target, false, state.Phase == Stage.Aim))
-                    {
+                    target = ReadyTarget(w, f, target);
+                    if (f.Id == w.PinnedId || target == null)
                         Recover(w, f);
-                        // Wait one planner pass so the switch can be granted.
-                        if (switchOpening) state.NextAttackAt = w.Now + 0.65f;
-                    }
+                    else
+                        state.AttackTarget = target.Id;
                 }
                 if (w.Now < state.Until && state.Phase != Stage.Aim) continue;
                 switch (state.Phase)
@@ -65,34 +62,31 @@ namespace BattleBoard
                         goto case Stage.Feint;
                     case Stage.Feint:
                         // Not the moment yet: stay loaded instead of throwing it away.
-                        if (!SafeWindow(w, f, target, false, true)
-                            && w.Now - state.ReadySince < Tactics.GroupReadyLimit - Tactics.GroupReleaseAimSeconds)
+                        if (!SafeWindow(w, f, target, false, true))
                         {
                             state.Phase = Stage.Hold;
                             state.Until = w.Now + 0.05f;
                             break;
                         }
                         state.Phase = Stage.Aim;
-                        state.Until = w.Now + Tactics.GroupReleaseAimSeconds;
                         goto case Stage.Aim;
                     case Stage.Aim:
                         if (!SafeWindow(w, f, target, false, true))
                         {
-                            Recover(w, f);
+                            state.Phase = Stage.Hold;
+                            state.Until = w.Now + 0.05f;
                             break;
                         }
                         Vector2 aim = Vector2.Normalize(target.Pos - f.Pos);
                         if (Vector2.Dot(f.Face, aim) < Tactics.GroupReleaseAimDot)
-                        {
-                            if (w.Now >= state.Until) Recover(w, f);
                             break;
-                        }
                         state.Phase = Stage.Release;
                         state.Until = w.Now + 0.16f;
                         state.Releases++;
                         state.LastSwingAt = w.Now;
                         state.PendingOutcome = true;
-                        SimLog.Write($"[SWING] t={w.Now:F2} #{f.Id} target=#{state.AttackTarget}");
+                        SimLog.Write($"[SWING] t={w.Now:F2} #{f.Id} target=#{state.AttackTarget} dist={(target.Pos - f.Pos).Length():F2} " +
+                            $"targetStage={target.Combat.Phase} faceErr={MathF.Abs(MathF.Atan2(target.Pos.Y - f.Pos.Y, target.Pos.X - f.Pos.X) * 180f / MathF.PI - MathF.Atan2(f.Face.Y, f.Face.X) * 180f / MathF.PI):F0}");
                         break;
                     case Stage.Release:
                         state.LastReleaseEnd = w.Now;
@@ -107,47 +101,17 @@ namespace BattleBoard
                 }
             }
 
-            // A visible release can interrupt a windup, but not another
-            // release. Defending never rewrites the committed matchup.
-            foreach (Fighter f in w.Agents)
-            {
-                if (!f.Alive || f.IsPlayer || f.Id == w.PinnedId || f.Combat.Phase == Stage.Release
-                    || f.Combat.Phase == Stage.Block) continue;
-                Fighter threat = null;
-                float nearest = float.MaxValue;
-                foreach (Fighter a in w.Agents)
-                {
-                    if (!a.Alive || a.Team == f.Team || a.Combat.Phase != Stage.Release) continue;
-                    Vector2 to = a.Pos - f.Pos;
-                    float distance = to.Length();
-                    if (distance < 0.01f || distance >= nearest || distance > Fighter.Reach + 0.25f) continue;
-                    Vector2 bearing = to / distance;
-                    if (!Tactics.CanGuard(true, false, a.Combat.AttackTarget == f.Id,
-                            Vector2.Dot(f.Face, bearing), Vector2.Dot(a.Face, -bearing), distance, Fighter.Reach)
-                        || !w.LineOfSight(f.Pos, a.Pos)) continue;
-                    if (a.Combat.AttackTarget == f.Id && f.Committed != a.Id
-                        && Commit.IsTemporaryTarget(a.Id, f.Id)
-                        && Roll(f.Id, a.Combat.Attempts, (uint)a.Id + 71u) >= 0.60f - Tactics.TemporarySideSurprise)
-                        continue;
-                    nearest = distance;
-                    threat = a;
-                }
-                if (threat == null) continue;
-                f.Combat.Phase = Stage.Block;
-                f.Combat.GuardAgainst = threat.Id;
-                f.Combat.Until = Math.Max(w.Now + 0.12f, threat.Combat.Until);
-                f.Combat.Blocks++;
-                f.Combat.LastBlockAt = w.Now;
-                SimLog.Write($"[BLOCK] t={w.Now:F2} #{f.Id} threat=#{threat.Id} kept=#{f.Committed}");
-            }
+            BlockIncoming(w);
 
             foreach (Fighter f in w.Agents)
             {
                 if (!f.Combat.PendingOutcome) continue;
                 f.Combat.PendingOutcome = false;
                 Fighter target = w.ById(f.Combat.AttackTarget);
-                bool through = target != null && !target.IsPlayer
-                    && !(target.Combat.Phase == Stage.Block && target.Combat.GuardAgainst == f.Id);
+                bool blocked = target != null && target.Combat.Phase == Stage.Block && target.Combat.GuardAgainst == f.Id;
+                bool through = target != null && !target.IsPlayer && !blocked;
+                SimLog.Write($"[HIT] t={w.Now:F2} #{f.Id} -> #{f.Combat.AttackTarget} {(blocked ? "blocked" : through ? "landed" : "no-effect")} " +
+                    $"dist={(target != null ? (target.Pos - f.Pos).Length() : -1f):F2}");
                 if (through) target.ShakenUntil = w.Now + 0.6f;
                 if (through && Commit.RecordTemporaryHit(f.Id, target.Id))
                     SimLog.Write($"[TEMP-STATS] t={w.Now:F2} #{f.Id} opening=#{target.Id} attempts={Commit.TemporaryAttempts} simulatedSuccesses={Commit.TemporarySuccesses}");
@@ -200,6 +164,65 @@ namespace BattleBoard
                 }
                 f.Combat.ReleaseAt = w.Now + hold;
             }
+        }
+
+        // Existing incoming releases get first refusal, before a loaded
+        // attack decides to release. Repeated reads reuse the same roll.
+        private static void BlockIncoming(World w)
+        {
+            foreach (Fighter f in w.Agents)
+            {
+                if (!f.Alive || f.IsPlayer || f.Id == w.PinnedId || f.Combat.Phase == Stage.Release
+                    || f.Combat.Phase == Stage.Block) continue;
+                Fighter threat = null;
+                float nearest = float.MaxValue;
+                foreach (Fighter a in w.Agents)
+                {
+                    if (!a.Alive || a.Team == f.Team || a.Combat.Phase != Stage.Release) continue;
+                    Vector2 to = a.Pos - f.Pos;
+                    float distance = to.Length();
+                    if (distance < 0.01f || distance >= nearest || distance > Fighter.Reach + 0.25f) continue;
+                    Vector2 bearing = to / distance;
+                    if (!Tactics.CanGuard(true, false, a.Combat.AttackTarget == f.Id,
+                            Vector2.Dot(f.Face, bearing), Vector2.Dot(a.Face, -bearing), distance, Fighter.Reach)
+                        || !w.LineOfSight(f.Pos, a.Pos)) continue;
+                    f.Combat.DefenseRolls ??= new Dictionary<int, (int, float, bool)>();
+                    if (!f.Combat.DefenseRolls.TryGetValue(a.Id, out var decision)
+                        || decision.Attempt != a.Combat.Attempts || decision.End != a.Combat.Until)
+                    {
+                        decision = (a.Combat.Attempts, a.Combat.Until,
+                            Roll(f.Id, a.Combat.Attempts, (uint)a.Id + 71u) < Tactics.GroupBlockChance);
+                        f.Combat.DefenseRolls[a.Id] = decision;
+                    }
+                    if (!decision.Allowed) continue;
+                    nearest = distance;
+                    threat = a;
+                }
+                if (threat == null) continue;
+                f.Combat.Phase = Stage.Block;
+                f.Combat.GuardAgainst = threat.Id;
+                f.Combat.Until = Math.Max(w.Now + 0.12f, threat.Combat.Until);
+                f.Combat.Blocks++;
+                f.Combat.LastBlockAt = w.Now;
+                SimLog.Write($"[BLOCK] t={w.Now:F2} #{f.Id} threat=#{threat.Id} dist={(threat.Pos - f.Pos).Length():F2} kept=#{f.Committed}");
+            }
+
+        }
+
+        private static Fighter ReadyTarget(World w, Fighter actor, Fighter target)
+        {
+            float distance = target?.Alive == true ? (target.Pos - actor.Pos).Length() : float.MaxValue;
+            if (distance <= 1.05f * Fighter.Reach) return target;
+            Fighter next = null;
+            float best = 1.05f * Fighter.Reach;
+            foreach (Fighter enemy in w.Agents)
+            {
+                float d = (enemy.Pos - actor.Pos).Length();
+                if (!enemy.Alive || enemy.Team == actor.Team || d <= 0.01f || d > best) continue;
+                next = enemy;
+                best = d;
+            }
+            return next ?? (distance <= Tactics.GroupHoldReach * Fighter.Reach ? target : null);
         }
 
         public static bool CanTakeTemporaryAttack(World w, Fighter actor, Fighter target)
@@ -258,10 +281,6 @@ namespace BattleBoard
                 opening = true;
             }
         }
-
-        private static bool Covers(Fighter enemy, Fighter actor)
-            => enemy != null && enemy.Combat.Phase == Stage.Block && enemy.Pos != actor.Pos
-                && Vector2.Dot(enemy.Face, Vector2.Normalize(actor.Pos - enemy.Pos)) >= 0.6f;
 
         private static void BiteFeint(World w, Fighter feinter, Fighter victim)
         {

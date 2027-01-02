@@ -10,7 +10,7 @@ Built for fast iteration on group-fight spatial behavior.
 ## Run
 
 - Windowed: double-click `run.bat` (or `run.bat <perSide> <line|offset|scatter|uneven>`). It checks for source changes and builds before launching (`dotnet run` alone uses the wrong runtime here; see below).
-- Headless smoke: `dotnet run -c Debug -- --headless <seconds> <perSide> [killEvery]`
+- Headless smoke: `dotnet run -c Debug -- --headless <seconds> <perSide> [killEvery] [line|offset|scatter|uneven]`
   e.g. `--headless 60 8 3` = 8v8, 60s, a kill every 3s after contact.
 - Combat checks: `run.bat --check-exchange` runs the scripted stage and guard checks.
 - Footwork checks: `run.bat --check-footwork` checks the shared controller and normal sim ticks.
@@ -70,7 +70,8 @@ back, shoving, inside a fighting pair, in reach.
 
 Every session (windowed or headless) writes `logs/battleboard_<timestamp>.log`
 under `bin/Debug/net10.0/`: `[PICK]` target decisions with the production rule
-that fired, `[SNAP]` full position/facing/phase snapshots every 5s, `[SWING]`
+that fired, `[SNAP]` full position/facing/phase snapshots every 1s windowed
+or 5s headless, `[SWING]`
 and `[BLOCK]` simulated releases and guards, `[KILL]` removals, `[METRIC]`
 cohesion numbers. `[TEMP-STATS]` counts published temporary switches and how
 many produced an in-range unguarded release (a proxy for an in-game hit).
@@ -81,14 +82,35 @@ many produced an in-range unguarded release (a proxy for an in-game hit).
 `ManagedGroupTactics.cs`, `ManagedGroupCoordination.cs`, `ManagedBattleLine.cs`
 and `FootMovement.cs` are linked from the mod. Candidate construction mirrors `ManagedChargeTargeting.BuildSnapshot` (grades,
 lead/projected distance, crossing pairs, pressured-ally, lone, flank).
+The current runtime is `cd70adb2`: the tested `8523f2fd` frontline plus
+the covered-opponent handoff, original attack FSM, narrow abandonment
+fixes and 80% managed defense. The `507c9c7b` FSM rewrite was rejected.
+Player focus feeds the same
+incoming, coverage, pressure, opening and crossing-pair reads as in the
+runtime adapter. The projected fighting-pair contact distance is 1.8 m.
+Handoff checks cover both player and AI support and preserve readied and
+released attacks. The rejected temporary quick-switch step-in is absent.
+The actual game build deploys to `Modules/BCCrBridge/bin/Win64_Shipping_Client`;
+BattleBoard builds separately and does not install a game DLL.
 Movement is a 2D port of `NativeMarchGoal` (same gates, blend weights,
 cohesion constants, FightGoal/Advance/Rejoin frame logic). Facing is the same
 `CombatFacing` blend with a finite turn rate. Exchange uses the shared guard
 visibility/range checks, threat attention, and a pause to reposition between
-attacks. Ready, hold, and feint can move and keep free facing; only final aim
-and release plant the feet. A feint is a single timed fake on the board, not
+attacks. Ready, hold, feint and pending aim keep free facing and movement;
+only a committed release tracks the swing target with follow-through
+locomotion. Planner changes, quick-switch offers and elapsed ready/aim
+time do not discard a load. A reachable alternate can receive that same
+swing without a new windup or permanent commitment change. Defense rolls
+once per attacker/release at 80%, before committing a waiting release.
+A feint is a single timed fake on the board, not
 a Bannerlord weapon-direction change. Timers approximate animation stages;
 the board does not model hit physics, weapon directions, or the full duel FSM.
+In particular the board's free pending-aim stage is not the runtime's
+restored release-alignment phase. No simulator movement/facing code was
+retuned for the ai166 correction. `python tools/check_managed_combat.py`
+(from the repo root) separately executes production exchange/counter
+branches with engine stand-ins and verifies the good attack states verbatim.
+Neither test substitutes for the user's visible-feint/MasterStrike playtest.
 
 Both runtimes use the same short-step policy: press during a recovery or
 retreat, give ground against a close visible windup, and use the outside

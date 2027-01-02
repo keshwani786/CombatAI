@@ -1631,6 +1631,7 @@ namespace CombatAI
                 _dodgeCooldown -= dt;
 
             bool managedGroup = ManagedChargeTargeting.AgentInManagedScope(Agent, Agent.Mission);
+            if (managedGroup) RefreshManagedReleaseRolls();
             Agent.ActionStage observedStage = target.GetCurrentActionStage(1);
             Agent.ActionStage pStage = observedStage;
             // group fight: an enemy swinging/feinting at SOMEONE ELSE is not our business
@@ -1866,20 +1867,32 @@ namespace CombatAI
                     _releaseRead = EffectiveReleaseRead();
             }
             bool threatInReach = InThreatReach(target);
-            if (releaseEdge && threatInReach)
+            if ((releaseEdge || managedGroup && pStage == Agent.ActionStage.AttackRelease) && threatInReach)
             {
-                CombatAiState.DodgeReleaseSeenCount++;
+                if (releaseEdge) CombatAiState.DodgeReleaseSeenCount++;
                 // Mid-our-release is the dominant seen->roll suppressor
                 // (can't step and swing at once) -- count it so the gap
                 // reads as attack-overlap, not a mystery.
-                if (ownStage == Agent.ActionStage.AttackRelease)
+                if (releaseEdge && ownStage == Agent.ActionStage.AttackRelease)
                     CombatAiState.DodgeSuppressedMidSwing++;
                 // Session 46h (user design): NO fixed reaction window -- the
                 // rating decides the CHANCE of defending at all. When the AI
                 // defends it answers instantly at the release edge. A failed
                 // roll latches _frozeThisRelease, which suppresses both the
                 // dodge/block split and the 1b race for this release.
-                if (BrainVs(target))
+                if (managedGroup)
+                {
+                    // One 80% decision per attacker/release, shared with the
+                    // side-threat path; no second chain or forecast penalty.
+                    // A release of our own cannot block. Wait until a legal
+                    // defensive opportunity instead of consuming its roll now.
+                    bool defends = ownStage != Agent.ActionStage.AttackRelease && SideReleaseRollOk(target);
+                    _frozeThisRelease = !defends;
+                    _defendAllowed = true;
+                    _defCommittedReset();
+                    _misreadDefendFlag = Agent.MovementControlFlag.None;
+                }
+                else if (BrainVs(target))
                 {
                     bool defends;
                     if (CombatAiState.BrainS3)
@@ -2148,13 +2161,14 @@ namespace CombatAI
             {
                 float effLatency = _reactionLatency
                     + (_vulnerableTimer > 0f ? 0.25f : 0f);
-                bool canReact = BrainVs(target)
+                bool canReact = managedGroup || BrainVs(target)
                     || _releaseElapsed >= effLatency * 0.55f;
                 if (canReact)
                 {
                     Agent.MovementControlFlag def = BlockFlagVs(target, target.GetCurrentActionDirection(1));
                     if (def != Agent.MovementControlFlag.None)
                     {
+                        if (managedGroup) NoteManagedGuardInput(target, def);
                         EnsureTargetAgent(target);
                         _lastThreat = target;
                         _defendTargetHold = DefendTargetHoldSeconds;
@@ -2231,7 +2245,7 @@ namespace CombatAI
                 // it is already the worst-case odds).
                 bool frontal = _freeTargetActive && ThreatBearingDeg(sideThreat) <= CombatAiState.FreeFrontalDeg;
                 bool sideOk = def != Agent.MovementControlFlag.None
-                    && (frontal
+                    && (managedGroup ? SideReleaseRollOk(sideThreat) : frontal
                         ? FreeFrontalRollOk(sideThreat)
                         : (!(SparBrainActive || _groupDefender) || SideReleaseRollOk(sideThreat)));
                 if (_freeTargetActive && def != Agent.MovementControlFlag.None && _sfLogCount < MaxSfLogs
@@ -2249,7 +2263,7 @@ namespace CombatAI
                 // pair path (_groupDefender=false) gets the same baited
                 // look vs a HELD attack at HoldFallMisreadShare -- a held
                 // swing the defender fell for should look like a bite.
-                if (!sideOk && def != Agent.MovementControlFlag.None
+                if (!managedGroup && !sideOk && def != Agent.MovementControlFlag.None
                     && CombatAiState.GroupFightMode && !sideThreat.IsMainAgent
                     && (_groupDefender
                         || (GfMoveClass(sideThreat) == PlayerCombatModel.MvHold
@@ -2261,6 +2275,7 @@ namespace CombatAI
                 }
                 if (sideOk)
                 {
+                    if (managedGroup) NoteManagedGuardInput(sideThreat, def);
                     // Torso follows the combat target -- retarget the side threat
                     // for the block so it visibly turns instead of a physics-only
                     // invisible-sword block. Session 62 rig: NEVER retarget for
@@ -9536,7 +9551,7 @@ namespace CombatAI
                     _detailedBlockLogCount++;
                     CombatAiLog.Log(
                         $"[HIT-US] Agent #{Agent.Index} ({Agent.Name}) took {damage} dmg from the player: " +
-                        $"ourActionType={Agent.GetCurrentActionType(1)} ourStage={Agent.GetCurrentActionStage(1)} " +
+                        $"result={collisionData.CollisionResult} ourActionType={Agent.GetCurrentActionType(1)} ourStage={Agent.GetCurrentActionStage(1)} " +
                         $"blowFlags={b.BlowFlag} strikeType={b.StrikeType} defenderStun={b.DefenderStunPeriod:F2}s " +
                         $"shieldBlock={collisionData.AttackBlockedWithShield} correctSide={collisionData.CorrectSideShieldBlock}.");
                 }

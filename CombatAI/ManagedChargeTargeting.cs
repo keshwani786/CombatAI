@@ -830,7 +830,21 @@ namespace CombatAI
                         Vec2.DotProduct(foe.LookDirection.AsVec2.Normalized(),
                             (actor.Position.AsVec2 - foe.Position.AsVec2).Normalized()));
                 },
-                Log = line => { if (McLog.Mode >= 1) McLog.Emit(line); }
+                Log = line => { if (McLog.Mode >= 1) McLog.Emit(line); },
+                AllyOn = (actorId, targetId) =>
+                {
+                    if (!agentById.TryGetValue(actorId, out Agent actor)
+                        || !agentById.TryGetValue(targetId, out Agent foe)) return false;
+                    foreach (KeyValuePair<Agent, Agent> pair in targets)
+                    {
+                        Agent ally = pair.Key;
+                        if (pair.Value == foe && ally != actor && ally.Team == actor.Team && ally.IsActive()
+                            && (ally.Position.AsVec2 - foe.Position.AsVec2).Length
+                                <= ManagedGroupTactics.GroupStartReach * ReachOf(ally))
+                            return true;
+                    }
+                    return false;
+                }
             };
             foreach (KeyValuePair<int, List<ActorSnapshot>> teamPair in teams)
             {

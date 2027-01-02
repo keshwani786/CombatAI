@@ -38,6 +38,7 @@ namespace CombatAI
         private const float LoneFarPenalty = 0.2f;   // grade crush: chasing stragglers abandons the battle
         private const float FreeAlternativeFactor = 0.7f;  // free enemy wins unless the joinable fight is clearly better
         private const float SwitchConfirmSeconds = 0.9f;
+        private const float CoverSwapRange = 1.5f;   // x reach
         private const int MaxLogs = 900;
 
         internal sealed class CombatContext
@@ -55,6 +56,7 @@ namespace CombatAI
             public Func<int, int, int> LineFit { get; set; }
             // The target is busy elsewhere and cannot guard against the actor.
             public Func<int, int, bool> Exposed { get; set; }
+            public Func<int, int, bool> AllyOn { get; set; }
             public Action<string> Log;
         }
 
@@ -392,6 +394,29 @@ namespace CombatAI
                         whyOf[i] = $"temp:switch(#{ts.TempTarget})";
                         continue;
                     }
+                }
+
+                // A teammate has my opponent covered. Take an uncovered attacker
+                // already on me instead of waiting for the normal peel.
+                int uncovered = -1;
+                float nearest = float.MaxValue;
+                if (!f.Held && f.Current >= 0 && !f.CurrentBlocked && combat?.AllyOn?.Invoke(f.Id, f.Current) == true)
+                    foreach (Candidate c in options[i])
+                        if (c.Id != f.Current && c.Incoming && c.Crossing == 0 && c.Distance < nearest
+                            && c.Distance <= f.Reach * CoverSwapRange && Claims(currentClaims, c.Id) == 0
+                            && combat.CanPursue?.Invoke(f.Id, c.Id) != false)
+                        {
+                            uncovered = c.Id;
+                            nearest = c.Distance;
+                        }
+                if (uncovered >= 0)
+                {
+                    picks[i] = uncovered;
+                    fixedPick[i] = true;
+                    whyOf[i] = $"commit:uncovered(#{uncovered})";
+                    AddClaim(currentClaims, uncovered, +1);
+                    Log($"[COMMIT] #{f.Id} -> #{uncovered} reason={whyOf[i]} left=#{f.Current}");
+                    continue;
                 }
 
                 // --- fixed rules: no change ---

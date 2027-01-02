@@ -12,7 +12,9 @@ namespace BattleBoard
 
         public static Vector2 Desired(World w, Targeting targeting, Fighter f)
         {
-            Fighter target = f.Committed >= 0 ? w.ById(f.Committed) : null;
+            Fighter target = f.Combat.IsAttacking ? w.ById(f.Combat.AttackTarget) : null;
+            if (target?.Alive != true)
+                target = f.Committed >= 0 ? w.ById(f.Committed) : null;
             bool hasTarget = target != null && target.Alive;
             Vector2 toTarget = hasTarget ? target.Pos - f.Pos : Vector2.Zero;
             float pd = toTarget.Length();

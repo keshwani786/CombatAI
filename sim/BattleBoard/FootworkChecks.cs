@@ -34,8 +34,54 @@ namespace BattleBoard
             CheckLivePinch();
             CheckEarlyPressure();
             CheckLiveTracking();
-            Console.WriteLine("Footwork checks passed: live tracking, early flank awareness, joint escape and facing, and safe blocked exits.");
+            CheckSwingTracking();
+            CheckLoadedFreedom();
+            Console.WriteLine("Footwork checks passed: live tracking and swing follow-through, early flank awareness, joint escape and facing, and safe blocked exits.");
             return 0;
+        }
+
+        private static void CheckSwingTracking()
+        {
+            foreach (Exchange.Stage stage in new[] { Exchange.Stage.Release })
+            {
+                var world = new World();
+                var targeting = new Targeting();
+                var actor = new Fighter(1, 1, 10f, 10f) { Committed = 2 };
+                var opponent = new Fighter(2, 2, 11.7f, 10.2f) { IsPlayer = true };
+                actor.Combat.Phase = stage;
+                actor.Combat.AttackTarget = opponent.Id;
+                world.Agents.AddRange(new[] { actor, opponent });
+                Movement.UpdateMap(world, actor);
+                var stick = Movement.Drive(world, targeting, actor, out string phase);
+                Check(phase == "swing-follow" && stick.Y > 0.3f && actor.Committed == opponent.Id,
+                    $"{stage} planted the feet instead of following the current swing target");
+                Check(Vector2.Dot(Vector2.Normalize(Facing.Desired(world, targeting, actor)),
+                    Vector2.Normalize(opponent.Pos - actor.Pos)) > 0.999f,
+                    $"{stage} stopped aiming at the actual swing target");
+            }
+        }
+
+        private static void CheckLoadedFreedom()
+        {
+            foreach (Exchange.Stage stage in new[] { Exchange.Stage.Ready, Exchange.Stage.Hold, Exchange.Stage.Feint, Exchange.Stage.Aim })
+            {
+                var world = new World();
+                var targeting = new Targeting();
+                var actor = new Fighter(1, 1, 10f, 10f) { Committed = 2 };
+                var opponent = new Fighter(2, 2, 12f, 10f) { IsPlayer = true };
+                var threat = new Fighter(3, 2, 10f, 11.4f) { Committed = actor.Id, Face = -Vector2.UnitY };
+                threat.Combat.Phase = Exchange.Stage.Ready;
+                threat.Combat.AttackTarget = actor.Id;
+                actor.Combat.AttackTarget = opponent.Id;
+                world.Agents.AddRange(new[] { actor, opponent, threat });
+                Movement.UpdateMap(world, actor);
+                Vector2 freeFacing = Facing.Desired(world, targeting, actor);
+                actor.Combat.Phase = stage;
+                Check(!actor.Combat.AimsSwing && Vector2.Distance(Facing.Desired(world, targeting, actor), freeFacing) < 0.001f,
+                    $"{stage} replaced free attention with release-only aim");
+                Movement.Drive(world, targeting, actor, out string phase);
+                Check(phase != "swing-follow", $"{stage} used release-only movement while still loaded");
+            }
         }
 
         private static void CheckBoundFacing()

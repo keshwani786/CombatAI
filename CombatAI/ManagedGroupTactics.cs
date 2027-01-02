@@ -202,7 +202,7 @@ namespace CombatAI
 
         internal const float GroupReleaseAimDot = 0.9f;
         internal const float GroupReleaseAimSeconds = 0.45f;
-        internal const float GroupReadyLimit = 2.2f;
+        internal const float GroupBlockChance = 0.80f;
         // Loading, holding and feinting are free (a block cancels them), so
         // they may start and stay loaded from farther out than a release.
         internal const float GroupStartReach = 1.35f;

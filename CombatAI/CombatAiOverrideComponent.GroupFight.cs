@@ -1033,7 +1033,7 @@ namespace CombatAI
         // so only the release is held to the view and exposure checks.
         private string ManagedAttackVeto(Agent target, bool starting, bool releasing = false)
         {
-            if (!CombatLive(target) || !ManagedAttackCommitted(target)) return "matchup";
+            if (!CombatLive(target) || starting && !ManagedAttackCommitted(target)) return "matchup";
             Vec2 to = target.Position.AsVec2 - Agent.Position.AsVec2;
             float distance = to.Length;
             float reach = MeleeReach();
@@ -1049,9 +1049,7 @@ namespace CombatAI
                     return "defend-or-reset";
                 return Vec2.DotProduct(view, to / distance) < 0.17f ? "turn" : null;
             }
-            if (!releasing)
-                return _managedDangerousRelease && ManagedPressureOffset().LengthSquared > 0.0001f
-                    && Vec2.DotProduct(view, FlatUnit(ManagedPressureOffset())) < 0.17f ? "incoming-release" : null;
+            if (!releasing) return null;
             bool inViewCheck = _pressureContact.Distance <= 2f * reach
                 || (_pressureContact.Approaching && _pressureContact.Arrival <= 0.60f);
             if (!ManagedGroupTactics.GroupViewSafe(ToPoint(view), ToPoint(to),
@@ -1090,6 +1088,7 @@ namespace CombatAI
 
         private Agent.MovementControlFlag ComputeManagedExchange(float dt)
         {
+            RefreshManagedReleaseRolls();
             Agent.ActionStage own = Agent.GetCurrentActionStage(1);
             bool aligning = _managedAimUntil > 0f;
             if (aligning && own == Agent.ActionStage.AttackRelease)
@@ -1100,35 +1099,34 @@ namespace CombatAI
             if (CommitmentActionInFlight && (_duelState != DuelState.Release || aligning)
                 && own != Agent.ActionStage.AttackRelease)
             {
-                // Normal spar-style guards still interrupt a ready. An unsafe
-                // position or lost matchup cancels it without letting go into a swing.
-                string veto = ManagedAttackVeto(_forcedDuelTarget, false, aligning);
-                // Their guard is on my line while a neighbour is open: drop the
-                // ready so the quick switch can take the opening.
-                if (!aligning && ManagedSuggestCommit.SwitchOffered(Agent.Index, Agent.Mission.CurrentTime) && _brainClock - _managedAttackStartedAt > 0.35f
-                    && CoversMe(_forcedDuelTarget)) veto ??= "switch-opening";
-                if (aligning && _managedDangerousRelease) veto ??= "incoming-release";
-                if (_brainClock - _managedAttackStartedAt > ManagedGroupTactics.GroupReadyLimit) veto ??= "ready-limit";
-                if (aligning && _brainClock >= _managedAimUntil) veto ??= "aim-timeout";
-                if (veto != null)
+                // Keep the baseline FSM. Only losing all reachable opponents
+                // cancels here; planner offers, turns and timeouts do not.
+                if (!KeepManagedReadyTarget())
                 {
-                    if (!CancelManagedReady(veto)) return _attackDir;
-                    // Wait one planner pass so the switch can be granted.
-                    if (veto == "switch-opening") _managedAttackAfter = _brainClock + 0.65f;
+                    if (!CancelManagedReady("no-target-in-reach")) return _attackDir;
                     aligning = false;
                     _forcedDuelTarget = _gfPair;
                 }
+                else if (aligning)
+                    _managedReleaseTarget = _forcedDuelTarget;
             }
 
             if (!aligning)
             {
                 DuelState previous = _duelState;
                 Agent.MovementControlFlag flags = ComputeDuelFlag(dt, advanceClock: false);
+                LogManagedExchange(previous, flags);
                 bool wasReady = previous == DuelState.Windup || previous == DuelState.FeintCancel || previous == DuelState.FeintReady;
                 if (_duelState != DuelState.Release || !wasReady)
                 {
                     if (wasReady && (flags & Agent.MovementControlFlag.AttackMask) == 0)
                     {
+                        bool defending = (flags & (Agent.MovementControlFlag.DefendMask | Agent.MovementControlFlag.DefendBlock)) != 0;
+                        if (!defending && _duelState != DuelState.Recover)
+                        {
+                            _duelState = previous;
+                            return flags | _attackDir;
+                        }
                         if (own != Agent.ActionStage.AttackRelease)
                             ManagedChargeTargeting.TryCancelUnreleasedAttack(Agent);
                         if (_duelState != DuelState.Recover) EnterApproach(false);
@@ -1136,10 +1134,9 @@ namespace CombatAI
                     }
                     return flags;
                 }
-                // Not the moment yet: stay loaded instead of throwing it away.
-                if (own != Agent.ActionStage.AttackRelease && ManagedAttackVeto(_duelTarget, false, true) != null
-                    && _brainClock - _managedAttackStartedAt
-                        < ManagedGroupTactics.GroupReadyLimit - ManagedGroupTactics.GroupReleaseAimSeconds)
+                // Baseline release gating, without the deadline that discarded
+                // loaded swings. FeintCancel/FeintReady are left untouched.
+                if (own != Agent.ActionStage.AttackRelease && ManagedAttackVeto(_duelTarget, false, true) != null)
                 {
                     _duelState = DuelState.Windup;
                     _duelTimer = 0f;
@@ -1149,10 +1146,25 @@ namespace CombatAI
                 }
                 _managedReleaseTarget = _duelTarget;
                 _managedAimUntil = _brainClock + ManagedGroupTactics.GroupReleaseAimSeconds;
-                if (_managedDangerousRelease && own != Agent.ActionStage.AttackRelease)
-                    return CancelManagedReady("incoming-release") ? Agent.MovementControlFlag.None : _attackDir;
             }
 
+            // Alignment used to cancel on any pressure. Only an actual legal
+            // defensive answer may interrupt a ready; use the same cached roll.
+            Agent incoming = CombatLive(_duelTarget)
+                && ManagedGuardThreat(_duelTarget, false, _duelTarget.GetCurrentActionStage(1) == Agent.ActionStage.AttackRelease)
+                ? _duelTarget : FindSparThreat(_duelTarget);
+            if (incoming != null && own != Agent.ActionStage.AttackRelease)
+            {
+                Agent.MovementControlFlag guard = BlockFlagVs(incoming, incoming.GetCurrentActionDirection(1));
+                if (guard != Agent.MovementControlFlag.None && SideReleaseRollOk(incoming))
+                {
+                    if (!CancelManagedReady("defense")) return _attackDir;
+                    NoteManagedGuardInput(incoming, guard);
+                    return guard;
+                }
+            }
+            if (ManagedAttackVeto(_managedReleaseTarget, false, true) != null)
+                return _attackDir;
             Vec2 aim = CombatLive(_managedReleaseTarget)
                 ? FlatUnit(_managedReleaseTarget.Position.AsVec2 - Agent.Position.AsVec2) : Vec2.Zero;
             if (Vec2.DotProduct(FlatUnit(ViewFacingOf(Agent)), aim) < ManagedGroupTactics.GroupReleaseAimDot)
@@ -1161,14 +1173,40 @@ namespace CombatAI
             return Agent.MovementControlFlag.None;
         }
 
-        private bool CoversMe(Agent enemy)
+        private int _managedExchangeStateLogs;
+        private void LogManagedExchange(DuelState previous, Agent.MovementControlFlag flags)
         {
-            if (!CombatLive(enemy)) return false;
-            Agent.ActionStage stage = enemy.GetCurrentActionStage(1);
-            Vec2 to = Agent.Position.AsVec2 - enemy.Position.AsVec2;
-            return (stage == Agent.ActionStage.Defend || stage == Agent.ActionStage.DefendParry)
-                && to.LengthSquared > 0.0001f
-                && Vec2.DotProduct(FlatUnit(ViewFacingOf(enemy)), to.Normalized()) >= 0.6f;
+            if (_managedExchangeStateLogs >= 180 || previous == _duelState) return;
+            _managedExchangeStateLogs++;
+            CombatAiLog.Log($"[GEXCHANGE] #{Agent.Index} {previous}->{_duelState} " +
+                $"own={Agent.GetCurrentActionStage(1)} actual={Agent.GetCurrentActionDirection(1)} " +
+                $"progress={Agent.GetCurrentActionProgress(1):F2} input={flags} " +
+                $"(FSM/input observation, not a confirmed visible feint)");
+        }
+
+        private bool KeepManagedReadyTarget()
+        {
+            float reach = MeleeReach();
+            float distance = CombatLive(_forcedDuelTarget)
+                ? (_forcedDuelTarget.Position.AsVec2 - Agent.Position.AsVec2).Length : float.MaxValue;
+            if (distance <= 1.05f * reach) return true;
+            Agent next = null;
+            float best = 1.05f * reach;
+            foreach (Agent enemy in Agent.Mission.Agents)
+            {
+                if (!CombatLive(enemy) || enemy == Agent || !enemy.IsHuman || enemy.HasMount
+                    || !Agent.IsEnemyOf(enemy)
+                    || MathF.Abs(enemy.Position.z - Agent.Position.z) > LocalFootMap.FloorTolerance) continue;
+                float d = (enemy.Position.AsVec2 - Agent.Position.AsVec2).Length;
+                if (d <= 0.01f || d > best) continue;
+                next = enemy;
+                best = d;
+            }
+            if (next == null) return distance <= ManagedGroupTactics.GroupHoldReach * reach;
+            if (_managedExchangeLogs++ < 45)
+                CombatAiLog.Log($"[GREADY] #{Agent.Index} keep-loaded #{_forcedDuelTarget?.Index ?? -1}->#{next.Index} reason=range");
+            _forcedDuelTarget = _duelTarget = next;
+            return true;
         }
 
         internal bool CanTakeTemporaryAttack(Agent target)
@@ -1983,7 +2021,8 @@ namespace CombatAI
         private Vec2 ManagedCombatFacing()
         {
             Vec2 pos = Agent.Position.AsVec2;
-            Agent target = _gfPair;
+            Agent target = CommitmentActionInFlight && CombatLive(_forcedDuelTarget)
+                ? _forcedDuelTarget : _gfPair;
             if (ManagedReleaseFacing)
             {
                 Agent releasingAt = CombatLive(_managedReleaseTarget) ? _managedReleaseTarget : target;
